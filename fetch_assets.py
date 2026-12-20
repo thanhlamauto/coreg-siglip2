@@ -4,7 +4,7 @@
     python3 -m pip install 'huggingface_hub>=0.27,<1'
     python3 fetch_assets.py /big/disk/p33            # about 125 GB, resumable: run it again after an interruption
 
-Then, if the H100 machine has no internet, copy the folder there with symlinks kept (rsync -a, or tar). Every source is public, so no account
+Then, if the GPU machine has no internet, copy the folder there with symlinks kept (rsync -a, or tar). Every source is public, so no account
 or token is needed. Parts: wheels, repos, models, adm, eval, refs, data. `--only data,refs` fetches some of them.
 """
 import argparse
@@ -39,7 +39,7 @@ REFS |= {s: (P31, f"runs/p31-coreg-full-400k-s0-2x5090/checkpoints/{s:07d}.pt") 
 def wheels(root: Path) -> None:
     tags = [f"manylinux_2_{i}_x86_64" for i in range(28, 4, -1)] + ["manylinux2014_x86_64", "manylinux2010_x86_64", "manylinux1_x86_64", "any"]
     plat = [x for p in tags for x in ("--platform", p)]
-    for name, req in (("train", HERE / "requirements-train.txt"), ("adm", HERE.parent / "requirements-adm.txt")):
+    for name, req in (("train", HERE / "requirements-train.txt"), ("adm", HERE / "requirements-adm.txt")):
         d = root / "wheels" / name
         d.mkdir(parents=True, exist_ok=True)
         tmp = root / "wheels" / ".tmp"  # wheels are several GB: not in the system's temporary folder
@@ -158,4 +158,4 @@ if __name__ == "__main__":
             r = p.relative_to(a.root)
             if r.parts[0] in ("wheels", "adm", "eval_assets", "refs", "in1k_wds", "hf") and not any(x.startswith(".") for x in r.parts) and "_rgb" not in p.name:
                 f.write(f"{p.stat().st_size}\t{r}\n")
-    print(f"FETCH DONE -> {a.root}. Next on the H100 machine: ROOT={a.root} bash setup.sh", flush=True)
+    print(f"FETCH DONE -> {a.root}. Next on the GPU machine: ROOT={a.root} bash run.sh setup", flush=True)

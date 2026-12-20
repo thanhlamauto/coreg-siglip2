@@ -521,6 +521,8 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
         f"sigma_0={sigma_0} tau={tau:.6f} warmup={warmup_steps} lr_sit={args.lr_sit} lr_dino={args.lr_dino}"
     )
 
+    if IS_MAIN:
+        (run_dir / "config.json").write_text(json.dumps({**vars(args), "world_size": WORLD, "sem_scale_value": sem_scale}, indent=2, default=str))
     wb_run, wb_mod = (None, None) if not IS_MAIN else init_wandb_run(args, run_dir, {"world_size": WORLD, "global_bs": 256, "local_bs": local_bs, **vars(args), "tau_computed": tau if is_variational else 0.0, "sem_scale_value": sem_scale, "repa_to_encoder": bool(args.repa_to_encoder) if args.mode in GRAD_MODES else None})
     if args.mode in GRAD_MODES and not args.smoke_mode and not args.allow_no_wandb:
         assert os.environ.get("WANDB_MODE", "online") == "online"

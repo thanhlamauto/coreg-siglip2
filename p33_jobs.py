@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""P3.3 measurement queue. Every GPU that is not training runs `p33_jobs.py worker --gpu K`.
+"""Measurement queue. run.sh starts one `p33_jobs.py worker --gpu K --run R` per measuring GPU; several jobs or nodes may share $OUT.
 
 A job needs one or more checkpoint files. It becomes ready as soon as they exist, so everything is measured while training goes on. Jobs are
 claimed through O_EXCL files in $OUT/jobs, so any number of workers can run. A failed job is tried twice; its log tail goes into REPORT.md.
 The report is rewritten after every job.
 
   p33_jobs.py list                 all jobs and their state
-  p33_jobs.py worker --gpu K       take ready jobs until nothing is left
+  p33_jobs.py worker --gpu K --run S1   take that experiment's ready jobs; waits for checkpoints only while its training is alive
+  p33_jobs.py status               training progress and job counts
   p33_jobs.py retry                forget failures (after a fix), then start workers again
 """
 from __future__ import annotations
@@ -17,7 +18,6 @@ import json
 import os
 import shlex
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -33,9 +33,9 @@ EVAL_DIR = Path(os.environ.get("EVAL_DIR", ROOT / "eval_assets"))
 TEST = os.environ.get("P33_TEST") == "1"  # tiny sample counts, for the preflight only
 
 RUNS = {  # name -> (run directory name, steps that are measured)
-    "S1": ("p33-s1-siglip2-sitb-200k", (25_000, 50_000, 100_000, 200_000)),
-    "S2": ("p33-s2-siglip2-dinorepa-sitb-200k", (25_000, 50_000, 100_000, 200_000)),
-    "L": ("p33-l-coreg-sitl-400k", (100_000, 200_000, 300_000, 400_000)),
+    "S1": ("siglip2_b_200k", (25_000, 50_000, 100_000, 200_000)),
+    "S2": ("siglip2_b_dinorepa_200k", (25_000, 50_000, 100_000, 200_000)),
+    "L": ("dino_l_400k", (100_000, 200_000, 300_000, 400_000)),
     "REF": ("", (25_000, 50_000, 100_000, 200_000)),  # finished DINOv2 CoREG-Full SiT-B/2: matched-step baseline for S1 and S2
 }
 REF_REPR_ONLY = (300_000, 400_000)  # DINOv2 encoders co-trained with SiT-B, compared with the encoder co-trained with SiT-L
@@ -67,8 +67,10 @@ def build() -> list[dict]:
             def fid(name, prio, configs, *extra, n=n10):
                 f = sum(int(c.split(":")[1]) for c in configs.split(","))
                 est = (f * k * 0.055 * (2 if "--cfg" in extra else 1) + 2.2 * len(configs.split(","))) * int(n) / 10_000
-                if TEST:
-                    configs = ",".join(c for c in configs.split(",") if int(c.split(":")[1]) <= 5) or "euler:2"
+                if TEST:  # one job of every kind, few steps; the SDE sampler has no short version
+                    if name not in ("few", "few_a2", "cfg2.3_few", "sde250", "sde250_a2"):
+                        return
+                    configs = ",".join([c for c in configs.split(",") if int(c.split(":")[1]) <= 3 or c.startswith("sde")][:3])
                 add(name, run, s, prio, round(est), [PY, HERE / "p31_evaluate.py", "--checkpoint", ck, "--step", s, "--n", n, "--configs", configs, "--csv", d / f"{s:07d}_{name}.csv",
                     "--out", ROOT / "samples" / f"{run}_{s:07d}_{name}", "--reg-dir", e.get("REG_DIR", ""), *tools, "--clip-div", *(["--batch", 50] if TEST else []), *extra], )
 
@@ -105,20 +107,21 @@ def build() -> list[dict]:
                         fid(f"match_a{a}", 57, "euler:6,euler:10", "--alpha", a)
                     add("latency", run, s, 58, 5, [PY, HERE / "p33_latency.py", "--run", f"{run}_{s:07d}", "--checkpoint", ck, "--repa-dir", e.get("REPA_DIR", ""), "--reg-dir", e.get("REG_DIR", ""),
                         "--out", OUT / "latency" / f"{run}_{s:07d}.json", *(["--quick"] if TEST else [])])
-                    for nfe in (3, 5) if run == "L" else ():
+                    for nfe in ((3,) if TEST else (3, 5)) if run == "L" else ():
                         add(f"bon_nfe{nfe}", run, s, 60, round(45 + 12 * nfe * k / 3), [PY, HERE / "p31_bon.py", "--nfe", nfe, "--checkpoint", ck, "--step", s, "--tag", f"{run}_{s:07d}_nfe{nfe}", "--out", OUT / "bon", "--repa-dir",
-                            e.get("REPA_DIR", ""), "--gd-dir", e.get("GD_DIR", ""), "--adm-dir", e.get("ADM_DIR", ""), "--adm-python", e.get("ADM_PYTHON", ""), "--adm-cache", OUT / "adm_cache", *(["--prompts", 200, "--nmax", 4] if TEST else [])])
+                            e.get("REPA_DIR", ""), "--gd-dir", e.get("GD_DIR", ""), "--adm-dir", e.get("ADM_DIR", ""), "--adm-python", e.get("ADM_PYTHON", ""), "--adm-cache", e.get("ADM_CACHE_DIR") or OUT / "adm_cache", *(["--prompts", 200, "--nmax", 4] if TEST else [])])
                 if (s == 100_000 and run != "L") or full or (run == "L" and s == 100_000):
                     fid("fid50k_sde250", 45, "sde:250", n=n50)
                     fid("fid50k_few", 46, "euler:3,euler:5", n=n50)
     for s in REF_REPR_ONLY:
         add("repr", "REF", s, 12, 6, [PY, HERE / "p33_repr.py", "one", "--checkpoint", ckpt("REF", s), "--label", "REF", "--step", s, "--eval-dir", EVAL_DIR, "--out", OUT / "repr" / f"REF_{s:07d}.json"])
-    for s in RUNS["S1"][1]:
-        c = {n: ckpt(r, s) for n, r in (("SigLIP2-S1", "S1"), ("SigLIP2-S2", "S2"), ("DINOv2", "REF"))}
-        add("cross", "SvsDINO", s, 13, 4, [PY, HERE / "p33_repr.py", "cross", "--encoders", *[f"{n}={p}" for n, p in c.items()], "--step", s, "--eval-dir", EVAL_DIR, "--out", OUT / "cross" / f"S_{s:07d}.json"], list(c.values()))
+    for owner, pairs in (("S1", (("SigLIP2-S1", "S1"), ("DINOv2", "REF"))), ("S2", (("SigLIP2-S2", "S2"), ("DINOv2", "REF"))), ("REF", (("SigLIP2-S1", "S1"), ("SigLIP2-S2", "S2"), ("DINOv2", "REF")))):
+        for s in RUNS["S1"][1]:
+            c = {n: ckpt(r, s) for n, r in pairs}
+            add("cross", owner, s, 13, 4, [PY, HERE / "p33_repr.py", "cross", "--encoders", *[f"{n}={p}" for n, p in c.items()], "--step", s, "--eval-dir", EVAL_DIR, "--out", OUT / "cross" / f"{owner}_{s:07d}.json"], list(c.values()))
     for s in RUNS["L"][1]:
         c = {"DINOv2-SiTL": ckpt("L", s), "DINOv2-SiTB": ckpt("REF", s)}
-        add("cross", "LvsB", s, 13, 3, [PY, HERE / "p33_repr.py", "cross", "--encoders", *[f"{n}={p}" for n, p in c.items()], "--step", s, "--eval-dir", EVAL_DIR, "--out", OUT / "cross" / f"L_{s:07d}.json"], list(c.values()))
+        add("cross", "L", s, 13, 3, [PY, HERE / "p33_repr.py", "cross", "--encoders", *[f"{n}={p}" for n, p in c.items()], "--step", s, "--eval-dir", EVAL_DIR, "--out", OUT / "cross" / f"L_{s:07d}.json"], list(c.values()))
     ids = [j["id"] for j in J]
     assert len(ids) == len(set(ids)), "duplicate job ids"
     return J
@@ -129,20 +132,12 @@ def f_(j, kind) -> Path:
     return JOBS / f"{j['id']}.{kind}"
 
 
-def alive(p: Path) -> bool:
+def alive(p: Path, seconds: int = 900) -> bool:
+    """Claims and trainings touch their file every minute; a file older than 15 minutes belongs to a job that was killed."""
     try:
-        c = json.loads(p.read_text())
-    except (OSError, ValueError):
-        return True  # being written
-    if c["host"] != socket.gethostname():
-        return True
-    try:
-        os.kill(c["pid"], 0)
-        return True
-    except ProcessLookupError:
+        return time.time() - p.stat().st_mtime < seconds
+    except OSError:
         return False
-    except PermissionError:
-        return True
 
 
 def state(j) -> str:
@@ -159,9 +154,12 @@ def state(j) -> str:
 
 def training_over(p: Path) -> bool:
     """True if the missing checkpoint will never appear: its training ended, or it is a reference file that was not fetched."""
-    if p.parent == REF_DIR:
-        return True
-    return (OUT / "train_state" / f"{p.parent.parent.name}.ended").is_file()
+    return p.parent == REF_DIR or (OUT / "train_state" / f"{p.parent.parent.name}.ended").is_file()
+
+
+def coming(j) -> bool:
+    """Worth waiting for: every missing checkpoint belongs to a training that is running now."""
+    return all(Path(p).is_file() or alive(OUT / "train_state" / f"{Path(p).parent.parent.name}.alive") for p in j["needs"])
 
 
 def claim(j) -> bool:
@@ -170,7 +168,7 @@ def claim(j) -> bool:
         fcntl.flock(lk, fcntl.LOCK_EX)
         if state(j) != "ready":
             return False
-        c.write_text(json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "gpu": os.environ.get("CUDA_VISIBLE_DEVICES"), "start": time.time()}))
+        c.write_text(json.dumps({"pid": os.getpid(), "host": os.uname().nodename, "gpu": os.environ.get("CUDA_VISIBLE_DEVICES"), "start": time.time()}))
     return True
 
 
@@ -183,22 +181,26 @@ def report() -> None:
             print("[worker] report failed, see out/report_error.log", flush=True)
 
 
-def worker(gpu: str, kinds: str | None) -> None:
+def worker(gpu: str, run: str | None) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu
     JOBS.mkdir(parents=True, exist_ok=True)
     child: list[subprocess.Popen] = []
+    held: list[Path] = []
 
     def stop(*_):
         for c in child:
             os.killpg(c.pid, signal.SIGTERM)
+        for c in held:  # give the job back at once instead of after the heartbeat timeout
+            c.unlink(missing_ok=True)
         sys.exit(143)
-    signal.signal(signal.SIGTERM, stop)
+    for sg in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sg, stop)
     idle = 0
     while True:
-        J = [j for j in build() if not kinds or any(x in j["id"] for x in kinds.split(","))]
+        J = [j for j in build() if run in (None, j["run"])]
         st = {j["id"]: state(j) for j in J}
         ready = sorted((j for j in J if st[j["id"]] == "ready"), key=lambda j: (j["prio"], -j["step"], -j["est"]))
-        if not any(v in ("waiting", "running", "ready") for v in st.values()):
+        if not any(v in ("running", "ready") or (v == "waiting" and not TEST and coming(j)) for j, v in zip(J, st.values())):
             break
         job = next((j for j in ready if claim(j)), None)
         if job is None:
@@ -215,9 +217,15 @@ def worker(gpu: str, kinds: str | None) -> None:
             lf.write(f"\n$ {shlex.join(job['cmd'])}\n")
             lf.flush()
             p = subprocess.Popen(job["cmd"], cwd=HERE, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
-            child[:] = [p]
-            rc = p.wait()
+            child[:], held[:] = [p], [f_(job, "claim")]
+            while True:
+                try:
+                    rc = p.wait(60)
+                    break
+                except subprocess.TimeoutExpired:
+                    f_(job, "claim").touch()
             child.clear()
+            held.clear()
         info = json.dumps({"rc": rc, "seconds": round(time.time() - t0), "gpu": gpu, "end": time.time()})
         if rc == 0:
             f_(job, "done").write_text(info)
@@ -234,17 +242,30 @@ def worker(gpu: str, kinds: str | None) -> None:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=("worker", "list", "retry"))
+    ap.add_argument("cmd", choices=("worker", "list", "status", "retry"))
     ap.add_argument("--gpu", default="0")
-    ap.add_argument("--only", default=None, help="comma list of substrings of job ids")
+    ap.add_argument("--run", default=None, choices=tuple(RUNS))
     a = ap.parse_args()
     JOBS.mkdir(parents=True, exist_ok=True)
     if a.cmd == "worker":
-        worker(a.gpu, a.only)
+        worker(a.gpu, a.run)
     elif a.cmd == "retry":
         for p in (*JOBS.glob("*.failed"), *JOBS.glob("*.tries")):
             p.unlink()
             print("cleared", p.name)
+    elif a.cmd == "status":
+        import csv
+        J = build()
+        for k, (name, steps) in RUNS.items():
+            st = [state(j) for j in J if j["run"] == k]
+            p, msg = ROOT / "work" / "runs" / name / "train_log.csv", "checkpoints fetched, nothing to train"
+            if name:
+                t = list(csv.DictReader(open(p))) if p.is_file() else []
+                e, h = OUT / "train_state" / f"{name}.ended", OUT / "train_state" / f"{name}.alive"
+                sps = float(t[-1]["steps_per_sec"]) if t else 0
+                msg = (f"step {t[-1]['step']}/{steps[-1]}  {sps:.2f} it/s  " + (f"{(steps[-1] - int(t[-1]['step'])) / sps / 3600:.1f} h left  " if sps else "") if t else "no steps yet  ") \
+                    + (e.read_text().strip() if e.is_file() else "running" if alive(h) else "not running")
+            print(f"{k:4s}{name or 'dino_b_ref':26s}{msg}\n      measurements: " + ", ".join(f"{x} {st.count(x)}" for x in ("done", "running", "ready", "waiting", "failed", "impossible") if x in st))
     else:
         J = build()
         for j in sorted(J, key=lambda j: (j["run"], j["step"], j["prio"])):

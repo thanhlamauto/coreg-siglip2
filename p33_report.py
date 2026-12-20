@@ -17,7 +17,7 @@ from pathlib import Path
 import p33_jobs as J
 
 OUT, ROOT = J.OUT, J.ROOT
-NAMES = {"S1": "S1 · SigLIP2, REPA=SigLIP2", "S2": "S2 · SigLIP2, REPA=DINOv2", "REF": "REF · DINOv2 (CoREG SiT-B/2 đã có)", "L": "L · DINOv2, SiT-L/2"}
+NAMES = {"S1": "S1 · siglip2_b (REPA=SigLIP2)", "S2": "S2 · siglip2_b_dinorepa (REPA=DINOv2)", "REF": "REF · dino_b_ref (CoREG SiT-B/2 đã có)", "L": "L · dino_l (SiT-L/2)"}
 B_RUNS = ("S1", "S2", "REF")
 L: list[str] = []
 
@@ -258,6 +258,7 @@ def representation() -> None:
                 ks += [x for x in p if x not in ks]
                 rows.append((run, s, p))
     table(["Run", "Bước"] + ks, [[r, k(s)] + [f(p.get(x), 4) for x in ks] for r, s, p in rows])
+    w("`attn_pool.latent` của SigLIP2 gốc có chuẩn rất nhỏ, nên tỉ lệ lớn ở cột này không có nghĩa là query lệch nhiều; xem mục 4.4 để biết attention thay đổi thật bao nhiêu.", "")
 
 
 def diag(run, s):
@@ -266,12 +267,12 @@ def diag(run, s):
 
 def cross() -> None:
     w("## 5. So sánh với DINOv2", "", "Debiased linear CKA trên cùng 2048 ảnh val (0 = không liên quan, 1 = giống nhau). Mốc so sánh là cặp hai encoder gốc: hai encoder chỉ được coi là hội tụ khi cặp đã train vượt cặp gốc.", "")
-    for tag, run in (("S", "S1"), ("L", "L")):
+    for tag, run in (("S1", "S1"), ("S2", "S2"), ("REF", "REF"), ("L", "L")):
         for s in J.RUNS[run][1]:
             d = js(OUT / "cross" / f"{tag}_{s:07d}.json")
-            if not d:
+            if not d or (tag in ("S1", "S2") and (OUT / "cross" / f"REF_{s:07d}.json").is_file()):  # the three-way table contains both
                 continue
-            w(f"### {'SigLIP2 và DINOv2 cùng SiT-B/2' if tag == 'S' else 'DINOv2 train cùng SiT-L và cùng SiT-B'}, {k(s)}", "")
+            w(f"### {'SigLIP2 và DINOv2 cùng SiT-B/2' if tag != 'L' else 'DINOv2 train cùng SiT-L và cùng SiT-B'}, {k(s)}", "")
             for key, vi in (("token_cka", "CKA của token toàn cục"), ("patch_cka", "CKA của patch cùng vị trí"), ("token_knn10", "Trùng 10-NN của token"), ("attention_cos", "cos giữa hai bản đồ attention")):
                 w(f"{vi}:", "")
                 table([""] + d["names"], [[n] + [f(v) for v in row] for n, row in zip(d["names"], d[key])])
@@ -365,8 +366,12 @@ def problems(warn) -> None:
     w("## 9. Lỗi và phần còn thiếu", "")
     jobs = J.build()
     st = [(j, J.state(j)) for j in jobs]
-    miss = [j["id"] for j, s in st if s in ("waiting", "ready", "running")]
-    imp = [j["id"] for j, s in st if s == "impossible"]
+    begun = {j["run"] for j, s in st if s in ("done", "failed", "running")} | {x for x in ("S1", "S2", "L") if (rd(x) / "train_log.csv").is_file()}
+    idle = [NAMES[x] for x in J.RUNS if x not in begun]
+    if idle:
+        w("Chưa chạy trong thư mục này: " + ", ".join(idle) + ".", "")
+    miss = [j["id"] for j, s in st if s in ("waiting", "ready", "running") and j["run"] in begun]
+    imp = [j["id"] for j, s in st if s == "impossible" and j["run"] in begun]
     if miss:
         w(f"Chưa xong {len(miss)}: " + ", ".join(f"`{x}`" for x in miss[:60]) + (" …" if len(miss) > 60 else ""), "")
     if imp:
@@ -376,13 +381,13 @@ def problems(warn) -> None:
         e = OUT / "train_state" / f"{J.RUNS[run][0]}.ended"
         rs = OUT / "train_state" / f"{J.RUNS[run][0]}.restarts"
         if rs.is_file() or (e.is_file() and "finished" not in e.read_text()):
-            tails.append((f"train {run}", OUT / "logs" / f"train_{run}.log"))
+            tails.append((f"train {run}", OUT / "logs" / f"{J.RUNS[run][0].rsplit(chr(95), 1)[0]}.train.log"))
         nf = rd(run) / "nonfinite_failure.json"
         if nf.is_file():
             w(f"`{run}` nonfinite_failure.json:", "", "```json", nf.read_text()[:3000], "```", "")
     for n, p in tails:
         w(f"`{n}`, cuối log:", "", "```", *[x[:300] for x in (p.read_text(errors="replace").splitlines()[-25:] if p.is_file() else ["(không có log)"])], "```", "")
-    if not (miss or imp or tails):
+    if not (miss or imp or tails or idle):
         w("Không có.", "")
 
 
@@ -432,7 +437,7 @@ def images() -> None:
 
 def main() -> None:
     R, warn = fid_rows(), []
-    w("# P3.3: SigLIP2 trên SiT-B/2 và CoREG trên SiT-L/2", "", "File này được tạo tự động sau mỗi phép đo. Gửi lại nguyên file. Dấu `-` là chưa đo; không có số nào được ước lượng.", "")
+    w("# CoREG với SigLIP2 (SiT-B/2) và DINOv2 (SiT-L/2)", "", "File này được tạo tự động sau mỗi phép đo. Gửi lại nguyên file. Dấu `-` là chưa đo; không có số nào được ước lượng.", "")
     warn += status(R)
     at = len(L)
     errs = []

@@ -20,6 +20,7 @@ import argparse
 import csv
 import gc
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -135,7 +136,7 @@ def main() -> None:
     def finish(solver, nfe, tag, d, npz, grid, samp_s, calls_per_batch, evals, c_all, f_all, clip_all):
         """Metrics and CSV row for one finished sample set. Runs in a worker thread while the next set is being sampled."""
         t1 = time.time()
-        m = pc.run_adm(a.adm_python, a.gd_dir, a.adm_dir, npz, out / "adm_cache")
+        m = pc.run_adm(a.adm_python, a.gd_dir, a.adm_dir, npz, Path(os.environ.get("ADM_CACHE_DIR") or out / "adm_cache"))
         adm_s = time.time() - t1
         assert len(set(calls_per_batch)) == 1, f"inconsistent velocity calls {set(calls_per_batch)}"
         n_batches = len(calls_per_batch)
