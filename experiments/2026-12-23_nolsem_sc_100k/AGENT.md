@@ -37,6 +37,7 @@ We **NEVER** multiply an unused loss term by `0`. Disabled computation paths are
 | Run 3 post-warmup (`1` single `backward()`) | Main pass skips `projectors[0]` & `final_linear_cls`; REPA pass skips `blocks[k:]`, `final_layer`, `unpatchify`, `final_linear_cls` | Shared `cond = embed_cond(t, y)` (identical CFG dropout mask!); `forward_repa_only(x_t, t, y, c_t.detach(), cond)` runs ONLY blocks `0..3` (`33%` of `B/2`) -> strictly `0.000` REPA grad leak to DINO |
 | Stage 2A (`head_c` only) | `projectors[0]`, `final_layer.linear`, `unpatchify`, norm/modulate on 256 image tokens, trunk autograd | `forward_cls_only(...)` runs trunk under `torch.no_grad()`, slices `h[:, 0:1]` before `norm_final`, applies grad ONLY to `final_linear_cls` (`v_img` diff `== 0.0` asserted) |
 | Eval with `--c0-override` (`Oracle` & `Stage 2C`) | `final_linear_cls` | `make_guided_vel_fn(..., compute_v_cls=False)` |
+| **System-level DDP + Compile Speedups** | Post-bwd comm stall, 9× per-microbatch `.item()` syncs, duplicate `x_embedder` in Run 3, uncompiled Stage 2A trunk | Bucketed `DDP(gradient_as_bucket_view=True)` + `bf16_compress_hook` + `no_sync()` on grad-accum; GPU tensor accumulators synced only every `log_every=50` steps; raised 80 GB `micro_bs` defaults (`B:256, L:96, XL:64`, auto OOM backoff); shared `x_tok` + `cond` inside `Run3CombinedWrapper`; compiled `ClsTrunkWrapper` + skipped `F.normalize(h_patch)` in Stage 2A |
 
 ---
 
@@ -87,7 +88,7 @@ RESUME_P17=1 ROOT="$ROOT" bash run.sh run1_b
 | Step | Command | Recommended GPUs | Notes / Expected Wall-Time (H100 80GB) |
 |---|---|---|---|
 | **0. Setup** | `ROOT=$ROOT bash run.sh setup` | CPU | ~2–3 min if venvs missing; 0s if reused from `2026-12-20` |
-| **1. CPU Audit** | `ROOT=$ROOT bash run.sh selftest` | CPU | `< 10s` — must print `ALL 10 FAST-PATH TESTS PASSED` |
+| **1. CPU Audit** | `ROOT=$ROOT bash run.sh selftest` | CPU | `< 15s` — must print `ALL 11 FAST-PATH TESTS PASSED` |
 | **2. Smoke Test** | `ROOT=$ROOT bash run.sh run3_norepa_b test` | 1 GPU | ~3–5 min (20 steps + Stage 2 + tiny eval + REPORT.md) |
 | **3. Run 2** | `ROOT=$ROOT bash run.sh run2_full_sc_b` | 1–4 GPUs | **Watch `mEf` densely at `5K–15K`!** Stop early only if instructed (use `COLLAPSE_ALERT` log) |
 | **4. Run 3** | `ROOT=$ROOT bash run.sh run3_norepa_b` | 2–4 GPUs | `0→100K` (~1.15× Run 1 step time due to 4-block REPA pass) + Stage 2 + eval |

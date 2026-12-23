@@ -19,8 +19,12 @@ sys.path.insert(0, str(HERE))
 
 from models_fast import (  # noqa: E402
     NULL_LABEL,
+    ClsTrunkWrapper,
     FastAdaptiveDINOTail,
     FastREGSiT,
+    MainFullWrapper,
+    MainNoClsWrapper,
+    Run3CombinedWrapper,
     SIT_CONFIGS,
     apply_reference_rms_constraint,
     infer_sit_size,
@@ -87,7 +91,6 @@ class _MockBaseSiT(nn.Module):
         self.x_embedder.forward = lambda x: self.x_embedder.proj(x).flatten(2).transpose(1, 2)
         self.pos_embed = nn.Parameter(torch.randn(1, grid * grid, hidden_size) * 0.02)
         self.t_embedder = nn.Sequential(nn.Linear(1, hidden_size))
-        self.t_embedder_orig = self.t_embedder
         self.y_embedder = _MockYEmbedder(1000, hidden_size, drop_prob=0.5)
         self.blocks = nn.ModuleList([_MockBlock(hidden_size) for _ in range(depth)])
         self.projectors = nn.ModuleList([nn.Linear(hidden_size, z_dim)])
@@ -236,7 +239,16 @@ def test_4_run3_norepa_leak_single_backward() -> None:
     blk0_diff = float((b0_low - b0_hi).abs().max().item())
     assert max_dino_diff < 1e-7, f"REPA leaked to DINO! max_diff={max_dino_diff}"
     assert blk0_diff > 1e-3, f"REPA failed to move SiT blocks[0..k-1]! blk0_diff={blk0_diff}"
-    print(f"[PASS 4] Run 3 1-bwd: repa_only skips tail/final/head_c; DINO grad diff={max_dino_diff:.2e} (<1e-7), SiT blk0 diff={blk0_diff:.3e} (>1e-3)")
+
+    # Verify Run3CombinedWrapper calls x_embedder EXACTLY ONCE (shared x_tok + cond!)
+    m_c = _make_mock_reg_sit(hidden_size=64, depth=6, encoder_depth=2, cls_dim=32)
+    x_calls = {"n": 0}
+    m_c.sit.x_embedder.register_forward_hook(lambda *_: x_calls.__setitem__("n", x_calls["n"] + 1))
+    cw = Run3CombinedWrapper(m_c)
+    vi_c, hp_c = cw(torch.randn(2, 4, 8, 8), torch.rand(2), torch.randint(0, 1000, (2,)), torch.randn(2, 32))
+    assert x_calls["n"] == 1, f"Run3CombinedWrapper called x_embedder {x_calls['n']} times (expected 1)!"
+    assert vi_c.shape == (2, 4, 8, 8) and hp_c.shape == (2, 16, 32)
+    print(f"[PASS 4] Run 3 1-bwd: repa_only skips tail/final/head_c; shared x_embedder calls=1; DINO grad diff={max_dino_diff:.2e}, SiT blk0 diff={blk0_diff:.3e}")
 
 
 def test_5_stage2a_head_only_invariance() -> None:
@@ -260,6 +272,11 @@ def test_5_stage2a_head_only_invariance() -> None:
     assert calls["proj"] == 0 and calls["final_lin"] == 0
     cls_diff = float((v_cls_fast.detach() - v_cls_ref).abs().max().item())
     assert cls_diff < 1e-6, f"Stage 2A v_cls mismatch: {cls_diff}"
+    # Also verify ClsTrunkWrapper matches full forward()
+    ctw = ClsTrunkWrapper(m)
+    v_cls_wrap = m.final_linear_cls(ctw(x, t, y, c))
+    wrap_diff = float((v_cls_wrap.detach() - v_cls_ref).abs().max().item())
+    assert wrap_diff < 1e-6, f"ClsTrunkWrapper mismatch: {wrap_diff}"
 
     opt = torch.optim.AdamW(m.final_linear_cls.parameters(), lr=1e-2)
     loss = (v_cls_fast - torch.randn_like(v_cls_fast)).pow(2).mean()
@@ -385,6 +402,118 @@ def test_10_cfg_c_and_sde250_async() -> None:
     print("[PASS 10] CFG_c exact parity (v_c diff=0.0) & sde250_guided_async (alpha=1,2,4,8; none/cfg_c/cfg_y) OK")
 
 
+def _ddp_worker(rank: int, world: int, port: int, out_path: str) -> None:
+    import contextlib
+    import os
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    if sys.platform == "darwin":
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0")
+    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    try:
+        # Sub-test A: Run 1 MainNoClsWrapper with ga=2 (no_sync wraps BOTH forward & backward!)
+        torch.manual_seed(42)
+        m1 = _make_mock_reg_sit()
+        for p in m1.final_linear_cls.parameters():
+            p.requires_grad = False
+        d1 = DDP(MainNoClsWrapper(m1), broadcast_buffers=False, gradient_as_bucket_view=True)
+        opt1 = torch.optim.AdamW(m1.parameters(), lr=1e-3)
+        torch.manual_seed(100 + rank)
+        for mb in range(2):
+            with (d1.no_sync() if mb == 0 else contextlib.nullcontext()):
+                vi, hp = d1(torch.randn(2, 4, 8, 8), torch.rand(2), torch.randint(0, 1000, (2,)), torch.randn(2, 32))
+                (0.5 * (vi.pow(2).mean() + hp.pow(2).mean())).backward()
+        opt1.step()
+
+        # Sub-test B: Run 2 MainFullWrapper with ga=2
+        torch.manual_seed(43)
+        m2 = _make_mock_reg_sit()
+        d2 = DDP(MainFullWrapper(m2), broadcast_buffers=False, gradient_as_bucket_view=True)
+        opt2 = torch.optim.AdamW(m2.parameters(), lr=1e-3)
+        torch.manual_seed(200 + rank)
+        for mb in range(2):
+            with (d2.no_sync() if mb == 0 else contextlib.nullcontext()):
+                vi, vc, hp = d2(torch.randn(2, 4, 8, 8), torch.rand(2), torch.randint(0, 1000, (2,)), torch.randn(2, 32))
+                (0.5 * (vi.pow(2).mean() + 0.03 * vc.pow(2).mean() + 0.5 * hp.pow(2).mean())).backward()
+        opt2.step()
+
+        # Sub-test C: Run 3 Run3CombinedWrapper + DDP(vreg_tail) with ga=2 (no_sync wraps BOTH fwd & bwd!) + zero REPA leak
+        def _run3_ddp(lam_repa: float):
+            torch.manual_seed(44)
+            m3 = _make_mock_reg_sit(hidden_size=64, depth=6, encoder_depth=2, cls_dim=32)
+            for p in m3.final_linear_cls.parameters():
+                p.requires_grad = False
+            t3 = FastAdaptiveDINOTail([_MockDINOBlock(32)], nn.LayerNorm(32), embed_dim=32)
+            d3 = DDP(Run3CombinedWrapper(m3), broadcast_buffers=False, gradient_as_bucket_view=True)
+            dt3 = DDP(t3, broadcast_buffers=False, gradient_as_bucket_view=True)
+            opt3 = torch.optim.AdamW(
+                list(m3.parameters()) + [p for n, p in t3.named_parameters() if not n.startswith("log_sigma_head.")],
+                lr=1e-3,
+            )
+            torch.manual_seed(300 + rank)
+            for mb in range(2):
+                ctx_s = d3.no_sync() if mb == 0 else contextlib.nullcontext()
+                ctx_t = dt3.no_sync() if mb == 0 else contextlib.nullcontext()
+                with ctx_s, ctx_t:
+                    h = torch.randn(2, 5, 32)
+                    hr = torch.randn(2, 32)
+                    hpf = F.normalize(torch.randn(2, 16, 32), dim=-1)
+                    x = torch.randn(2, 4, 8, 8)
+                    tv = torch.rand(2)
+                    yb = torch.randint(0, 1000, (2,))
+                    ec = torch.randn(2, 32)
+                    mu, _ = dt3(h)
+                    c0, _, _ = apply_reference_rms_constraint(mu, hr)
+                    ct = (1.0 - tv[:, None]) * c0 + tv[:, None] * ec
+                    vi, hp = d3(x, tv, yb, ct)
+                    loss = 0.5 * (vi.pow(2).mean() + lam_repa * (-(F.normalize(hp, dim=-1) * hpf).sum(-1).mean()))
+                    loss.backward()
+            dino_g = [p.grad.detach().clone() for n, p in t3.named_parameters() if not n.startswith("log_sigma_head.") and p.grad is not None]
+            opt3.step()
+            return m3, dino_g
+
+        m3_lo, g_lo = _run3_ddp(0.5)
+        m3_hi, g_hi = _run3_ddp(100.0)
+        leak = max(float((a - b).abs().max().item()) for a, b in zip(g_lo, g_hi))
+        torch.save({
+            "m1": m1.sit.blocks[0].fc.weight.detach().clone(),
+            "m2": m2.sit.blocks[0].fc.weight.detach().clone(),
+            "m3": m3_lo.sit.blocks[0].fc.weight.detach().clone(),
+            "leak": leak,
+        }, out_path)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_11_ddp_overlap_gloo_2ranks() -> None:
+    import socket
+    import subprocess
+    import tempfile
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    with tempfile.TemporaryDirectory() as td:
+        pths = [str(Path(td) / f"r{r}.pt") for r in range(2)]
+        procs = []
+        for r in range(2):
+            cmd = [
+                sys.executable, "-c",
+                f"import sys; sys.path.insert(0, {str(HERE)!r}); import test_fast_paths_cpu as t; t._ddp_worker({r}, 2, {port}, {pths[r]!r})",
+            ]
+            procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        for r, p in enumerate(procs):
+            out, err = p.communicate(timeout=45)
+            assert p.returncode == 0, f"DDP rank {r} failed rc={p.returncode}: {out}\n{err}"
+        res = [torch.load(pths[r], map_location="cpu", weights_only=True) for r in range(2)]
+    for k in ("m1", "m2", "m3"):
+        diff = float((res[0][k] - res[1][k]).abs().max().item())
+        assert diff < 1e-6, f"DDP rank mismatch for {k}: {diff}"
+    assert max(res[0]["leak"], res[1]["leak"]) < 1e-7, f"DDP Run 3 REPA leak: {res[0]['leak']}, {res[1]['leak']}"
+    print(f"[PASS 11] 2-rank gloo DDP overlap (ga=2 no_sync): Run 1/2/3 rank diff=0.0, Run 3 leak={max(res[0]['leak'], res[1]['leak']):.2e}")
+
+
 def main() -> None:
     for fn in (
         test_1_stage1_skips_head_c,
@@ -397,9 +526,10 @@ def main() -> None:
         test_8_sit_xl_shape_and_infer,
         test_9_stage2c_prior_and_c0_override,
         test_10_cfg_c_and_sde250_async,
+        test_11_ddp_overlap_gloo_2ranks,
     ):
         fn()
-    print("\nALL 10 FAST-PATH TESTS PASSED")
+    print("\nALL 11 FAST-PATH TESTS PASSED")
 
 
 if __name__ == "__main__":

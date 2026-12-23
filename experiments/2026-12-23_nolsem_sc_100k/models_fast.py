@@ -139,8 +139,15 @@ class FastREGSiT(nn.Module):
         y_emb = self.sit.y_embedder(y, self.training or self.sit.y_embedder.training)
         return t_emb + y_emb
 
-    def _embed_tokens(self, x: torch.Tensor, cls_token: torch.Tensor) -> torch.Tensor:
-        x_tok = self.sit.x_embedder(x) + self.sit.pos_embed
+    def embed_x(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute image patch embeddings + pos_embed ONCE (shared across Run 3 main & REPA passes)."""
+        return self.sit.x_embedder(x) + self.sit.pos_embed
+
+    def _embed_tokens(
+        self, x: torch.Tensor, cls_token: torch.Tensor, x_tok: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if x_tok is None:
+            x_tok = self.embed_x(x)
         cls_emb = self.wg_norm(self.cls_projectors2(cls_token)).unsqueeze(1)
         return torch.cat([cls_emb, x_tok], dim=1)
 
@@ -153,8 +160,9 @@ class FastREGSiT(nn.Module):
         return_proj: bool = True,
         compute_v_cls: bool = True,
         cond: torch.Tensor | None = None,
+        x_tok: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        h = self._embed_tokens(x, cls_token)
+        h = self._embed_tokens(x, cls_token, x_tok=x_tok)
         if cond is None:
             cond = self.embed_cond(t, y)
 
@@ -186,9 +194,10 @@ class FastREGSiT(nn.Module):
         y: torch.Tensor,
         cls_token: torch.Tensor,
         cond: torch.Tensor | None = None,
+        x_tok: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run ONLY blocks[0..encoder_depth-1] + projectors[0] (skips tail blocks, final_layer, unpatchify, head_c)."""
-        h = self._embed_tokens(x, cls_token)
+        h = self._embed_tokens(x, cls_token, x_tok=x_tok)
         if cond is None:
             cond = self.embed_cond(t, y)
         enc_d = int(self.sit.encoder_depth)
@@ -218,7 +227,7 @@ class FastREGSiT(nn.Module):
         return self.final_linear_cls(h_cls_mod)
 
 
-# Static-graph wrappers so torch.compile generates one optimal kernel per fast path (no branching/recompiles).
+# Static-graph wrappers so torch.compile & DDP generate one optimal bucketed graph per fast path.
 class MainNoClsWrapper(nn.Module):
     def __init__(self, m: FastREGSiT):
         super().__init__()
@@ -243,8 +252,11 @@ class MainNoProjNoClsWrapper(nn.Module):
         super().__init__()
         self.m = m
 
-    def forward(self, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, c: torch.Tensor, cond: torch.Tensor):
-        v_img, _, _ = self.m(x, t, y, c, return_proj=False, compute_v_cls=False, cond=cond)
+    def forward(
+        self, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, c: torch.Tensor,
+        cond: torch.Tensor, x_tok: torch.Tensor | None = None,
+    ):
+        v_img, _, _ = self.m(x, t, y, c, return_proj=False, compute_v_cls=False, cond=cond, x_tok=x_tok)
         return v_img
 
 
@@ -253,8 +265,43 @@ class RepaOnlyWrapper(nn.Module):
         super().__init__()
         self.m = m
 
-    def forward(self, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, c: torch.Tensor, cond: torch.Tensor):
-        return self.m.forward_repa_only(x, t, y, c, cond=cond)
+    def forward(
+        self, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, c: torch.Tensor,
+        cond: torch.Tensor, x_tok: torch.Tensor | None = None,
+    ):
+        return self.m.forward_repa_only(x, t, y, c, cond=cond, x_tok=x_tok)
+
+
+class Run3CombinedWrapper(nn.Module):
+    """Single-module DDP-safe wrapper for Run 3 post-warmup (1 fwd/bwd, shared x_tok & cond, 0.0 REPA->DINO)."""
+
+    def __init__(self, m: FastREGSiT):
+        super().__init__()
+        self.m = m
+
+    def forward(self, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, c_t: torch.Tensor):
+        x_tok = self.m.embed_x(x)
+        cond = self.m.embed_cond(t, y)
+        v_img, _, _ = self.m(x, t, y, c_t, return_proj=False, compute_v_cls=False, cond=cond, x_tok=x_tok)
+        h_proj = self.m.forward_repa_only(x, t, y, c_t.detach(), cond=cond, x_tok=x_tok)
+        return v_img, h_proj
+
+
+class ClsTrunkWrapper(nn.Module):
+    """Stage 2A frozen-trunk wrapper returning h_cls_mod (preserves y_embedder.training dropout, compilable)."""
+
+    def __init__(self, m: FastREGSiT):
+        super().__init__()
+        self.m = m
+
+    def forward(self, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, c_t: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            h = self.m._embed_tokens(x, c_t)
+            cond = self.m.embed_cond(t, y)
+            for blk in self.m.sit.blocks:
+                h = blk(h, cond)
+            shift, scale = self.m.sit.final_layer.adaLN_modulation(cond).chunk(2, dim=-1)
+            return self.m._modulate(self.m.sit.final_layer.norm_final(h[:, 0:1]), shift, scale).squeeze(1)
 
 
 class DINOEarlyTrunk(nn.Module):

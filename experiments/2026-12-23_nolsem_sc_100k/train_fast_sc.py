@@ -24,6 +24,7 @@ exact global-batch-256 parity across GPU counts, auto microbatch backoff on OOM)
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import csv
 import datetime
@@ -40,6 +41,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 
 from m2_wds_dataset import DistributedResumableSampler, ResumableSampler, WdsLatents, worker_init_fn
@@ -47,11 +49,11 @@ from models_fast import (
     NULL_LABEL,
     SD_VAE_SCALE,
     SIGMAS,
+    ClsTrunkWrapper,
     FastREGSiT,
     MainFullWrapper,
     MainNoClsWrapper,
-    MainNoProjNoClsWrapper,
-    RepaOnlyWrapper,
+    Run3CombinedWrapper,
     apply_reference_rms_constraint,
     build_dino_stack,
     build_fast_reg_sit,
@@ -132,14 +134,32 @@ def _parse_steps(s: str) -> set[int]:
     return {int(x.strip()) for x in s.split(",") if x.strip()}
 
 
+def _wrap_ddp(mod: nn.Module, local_rank: int, is_ddp: bool, use_bf16_hook: bool = True, find_unused: bool = False) -> nn.Module:
+    """Wrap module in DDP for bucketed comm/compute overlap + optional bf16 gradient compression."""
+    if not is_ddp:
+        return mod
+    is_cuda = torch.cuda.is_available() and dist.get_backend() == "nccl"
+    ddp = DDP(
+        mod,
+        device_ids=[local_rank] if is_cuda else None,
+        broadcast_buffers=False,
+        gradient_as_bucket_view=True,
+        find_unused_parameters=find_unused,
+    )
+    if use_bf16_hook and is_cuda:
+        from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
+        ddp.register_comm_hook(state=None, hook=default_hooks.bf16_compress_hook)
+    return ddp
+
+
 def _default_microbatch(arch: str, local_bs: int) -> int:
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 24.0
     if arch == "XL":
-        cap = 32 if vram_gb >= 65 else (16 if vram_gb >= 35 else 8)
+        cap = 64 if vram_gb >= 75 else (32 if vram_gb >= 35 else 16)
     elif arch == "L":
-        cap = 48 if vram_gb >= 65 else (24 if vram_gb >= 35 else 12)
+        cap = 96 if vram_gb >= 75 else (48 if vram_gb >= 35 else 24)
     else:
-        cap = 64 if vram_gb >= 35 else 32
+        cap = 256 if vram_gb >= 75 else (128 if vram_gb >= 35 else 64)
     mb = min(local_bs, cap)
     while local_bs % mb != 0 and mb > 1:
         mb //= 2
@@ -189,6 +209,8 @@ def main() -> None:
     ap.add_argument("--num-workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--no-ddp-overlap", action="store_true", help="Fallback to manual post-backward all-reduce")
+    ap.add_argument("--no-bf16-comm", action="store_true", help="Disable bf16 DDP gradient compression hook")
     ap.add_argument("--stop-on-collapse", action="store_true", help="Exit cleanly if mEf > 0.50 (optional guardrail for Run 2)")
     ap.add_argument("--skip-init-diag", action="store_true")
     ap.add_argument("--smoke", action="store_true")
@@ -464,31 +486,68 @@ def main() -> None:
     else:
         raw_model.train()
 
-    # Static-graph torch.compile wrappers per fast path
-    fwd_nocls: nn.Module = MainNoClsWrapper(raw_model)
-    fwd_full: nn.Module = MainFullWrapper(raw_model)
-    fwd_noproj_nocls: nn.Module = MainNoProjNoClsWrapper(raw_model)
-    fwd_repa_only: nn.Module = RepaOnlyWrapper(raw_model)
-    fwd_dino_early: nn.Module = dino_early
-    fwd_repa_tail: nn.Module = repa_tail
-    fwd_vreg_tail: nn.Module = vreg_tail
-    if (not args.no_compile) and dev.type == "cuda":
+    # Static-graph DDP + torch.compile wrappers per fast path (true bucketed comm/compute overlap + bf16 comm).
+    use_ddp_overlap = is_ddp and (not args.no_ddp_overlap)
+    use_bf16_comm = not args.no_bf16_comm
+    can_compile = (not args.no_compile) and dev.type == "cuda"
+
+    def _compile_if(m: nn.Module, label: str) -> nn.Module:
+        if not can_compile:
+            return m
         try:
-            fwd_dino_early = torch.compile(dino_early)
-            fwd_repa_tail = torch.compile(repa_tail)
-            if mode != "stage2a":
-                fwd_vreg_tail = torch.compile(vreg_tail)
-            if mode == "coreg_full_sc" or mode == "stage2b":
-                fwd_full = torch.compile(fwd_full)
-            elif mode == "stage1_nolsem_sc":
-                fwd_nocls = torch.compile(fwd_nocls)
-            elif mode == "stage1_nolsem_sc_norepa_dino":
-                fwd_nocls = torch.compile(fwd_nocls)
-                fwd_noproj_nocls = torch.compile(fwd_noproj_nocls)
-                fwd_repa_only = torch.compile(fwd_repa_only)
-            log(f"[compile] torch.compile enabled for mode={mode}", is_main)
+            cm = torch.compile(m)
+            log(f"[compile] enabled for {label}", is_main)
+            return cm
         except Exception as e:
-            log(f"[compile] skipped ({e})", is_main)
+            log(f"[compile] skipped for {label} ({e})", is_main)
+            return m
+
+    fwd_dino_early: nn.Module = _compile_if(dino_early, "dino_early")
+    fwd_repa_tail: nn.Module = _compile_if(repa_tail, "repa_tail")
+
+    # Eagerly wrap active model for step 0; lazily wrap post-warmup modules (Run 3 / vreg_tail) at step == warmup_steps
+    ddp_sit_active: nn.Module | None = None
+    ddp_vreg_active: nn.Module | None = None
+    fwd_sit_exec: nn.Module | None = None
+    fwd_vreg_exec: nn.Module | None = None
+    fwd_cls_trunk: nn.Module | None = None
+    ddp_head_c: nn.Module | None = None
+    run3_post_ready = False
+
+    def _setup_post_warmup_ddp() -> None:
+        nonlocal ddp_sit_active, ddp_vreg_active, fwd_sit_exec, fwd_vreg_exec, run3_post_ready
+        if run3_post_ready:
+            return
+        if use_ddp_overlap:
+            # Wrap vreg_tail on first post-warmup step (unused during warmup => zero DDP stall!)
+            ddp_vreg_active = _wrap_ddp(vreg_tail, local_rank, True, use_bf16_hook=use_bf16_comm)
+            fwd_vreg_exec = _compile_if(ddp_vreg_active, "vreg_tail_ddp")
+            if mode == "stage1_nolsem_sc_norepa_dino":
+                ddp_sit_active = _wrap_ddp(Run3CombinedWrapper(raw_model), local_rank, True, use_bf16_hook=use_bf16_comm)
+                fwd_sit_exec = _compile_if(ddp_sit_active, "run3_combined_ddp")
+        else:
+            fwd_vreg_exec = _compile_if(vreg_tail, "vreg_tail")
+            if mode == "stage1_nolsem_sc_norepa_dino":
+                fwd_sit_exec = _compile_if(Run3CombinedWrapper(raw_model), "run3_combined")
+        run3_post_ready = True
+
+    if mode == "stage2a":
+        fwd_cls_trunk = _compile_if(ClsTrunkWrapper(raw_model), "stage2a_cls_trunk")
+        if use_ddp_overlap:
+            ddp_head_c = _wrap_ddp(raw_model.final_linear_cls, local_rank, True, use_bf16_hook=use_bf16_comm)
+        else:
+            ddp_head_c = raw_model.final_linear_cls
+    elif mode in ("coreg_full_sc", "stage2b"):
+        raw_w = MainFullWrapper(raw_model)
+        ddp_sit_active = _wrap_ddp(raw_w, local_rank, use_ddp_overlap, use_bf16_hook=use_bf16_comm)
+        fwd_sit_exec = _compile_if(ddp_sit_active, f"{mode}_ddp" if use_ddp_overlap else mode)
+    else:  # stage1_nolsem_sc or stage1_nolsem_sc_norepa_dino
+        raw_w = MainNoClsWrapper(raw_model)
+        if mode == "stage1_nolsem_sc" or cur_step < args.warmup_steps:
+            ddp_sit_active = _wrap_ddp(raw_w, local_rank, use_ddp_overlap, use_bf16_hook=use_bf16_comm)
+            fwd_sit_exec = _compile_if(ddp_sit_active, f"{mode}_warmup_ddp" if use_ddp_overlap else mode)
+        if cur_step >= args.warmup_steps:
+            _setup_post_warmup_ddp()
 
     # Eval assets (rank 0 only)
     val_b = in500_b = val_rgb = in500_rgb = val_eps_c = in500_eps_c = None
@@ -704,116 +763,132 @@ def main() -> None:
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
 
+    # Persistent GPU scalar accumulators (ZERO per-microbatch .item() CUDA-CPU syncs!)
+    acc_keys = ("img", "sem", "repa", "tot", "raw_rms", "norm_rms", "ref_rms", "cos")
+    acc_t = {k: torch.zeros((), device=dev, dtype=torch.float32) for k in acc_keys}
+    zero_t = torch.zeros((), device=dev, dtype=torch.float32)
+
     while cur_step < args.stop_step:
         imgs_u8, lat_raw, y_all = next(data_iter)
         in_warmup = (mode in ("stage1_nolsem_sc", "coreg_full_sc", "stage1_nolsem_sc_norepa_dino")) and (cur_step < args.warmup_steps)
-        # Re-use optimizer step zeroing
+        if (not in_warmup) and mode in ("stage1_nolsem_sc", "coreg_full_sc", "stage1_nolsem_sc_norepa_dino") and (not run3_post_ready):
+            _setup_post_warmup_ddp()
+        want_log = ((cur_step + 1) % args.log_every == 0) or ((cur_step + 1) == args.stop_step)
         opt.zero_grad(set_to_none=True)
 
         # Auto microbatch backoff loop (if OOM, shrink micro_bs and retry this exact batch)
         while True:
             try:
-                acc_img = acc_sem = acc_repa = acc_tot = 0.0
-                acc_raw_rms = acc_norm_rms = acc_ref_rms = acc_cos = acc_mef = 0.0
-                n_acc = local_bs // micro_bs
+                for k in acc_keys:
+                    acc_t[k].zero_()
+                last_c0_for_mef: torch.Tensor | None = None
                 for m0 in range(0, local_bs, micro_bs):
                     m1 = m0 + micro_bs
+                    is_last_mb = (m1 >= local_bs)
                     scale_mb = float(micro_bs) / float(local_bs)
                     img_b = imgs_u8[m0:m1].to(dev, non_blocking=True)
                     z0_b = _decode_moments_to_z0(lat_raw[m0:m1].to(dev, non_blocking=True))
                     y_b = y_all[m0:m1].to(dev, non_blocking=True, dtype=torch.long)
 
                     inp_dino = preprocess_u8_to_dino224(img_b, dino_mean, dino_std)
-                    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
                         h7 = fwd_dino_early(inp_dino)
                         h_cls_f, h_patch_f = fwd_repa_tail(h7)
                     h_cls_f_f32 = h_cls_f.float()
-                    h_patch_norm = F.normalize(h_patch_f.float(), dim=-1)
+                    h_patch_norm = F.normalize(h_patch_f.float(), dim=-1) if uses_repa_loss else None
 
-                    # Stage 1 warmup OR Stage 2A/2B: vreg_tail strictly frozen under torch.no_grad()
-                    if in_warmup and is_stage1_nolsem:
-                        # Physically skip vreg_tail fwd & bwd during warmup!
-                        c0 = h_cls_f_f32.detach()
-                        raw_rms_b = ref_rms_b = h_cls_f_f32.pow(2).mean(-1).sqrt()
-                        cos_b = torch.ones_like(raw_rms_b)
-                    elif in_warmup and mode == "coreg_full_sc":
-                        c0 = h_cls_f_f32.detach()
-                        raw_rms_b = ref_rms_b = h_cls_f_f32.pow(2).mean(-1).sqrt()
-                        cos_b = torch.ones_like(raw_rms_b)
-                    elif mode in ("stage2a", "stage2b"):
-                        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                            u_cur, _ = vreg_tail(h7)
-                        c0, raw_rms_b, ref_rms_b = apply_reference_rms_constraint(u_cur.float(), h_cls_f_f32, eps=1e-6)
-                        c0 = c0.detach()
-                        cos_b = F.cosine_similarity(c0, h_cls_f_f32, dim=-1)
-                    else:
-                        # Post-warmup co-evolution (1 fwd / 1 bwd, skips log_sigma_head completely!)
-                        with torch.autocast("cuda", dtype=torch.bfloat16):
-                            u_cur, _ = fwd_vreg_tail(h7)
-                        c0, raw_rms_b, ref_rms_b = apply_reference_rms_constraint(u_cur.float(), h_cls_f_f32, eps=1e-6)
-                        cos_b = F.cosine_similarity(c0.detach(), h_cls_f_f32, dim=-1)
+                    # DDP no_sync() on non-final microbatches for true overlap on the final microbatch!
+                    sit_sync_ctx = (
+                        ddp_sit_active.no_sync()
+                        if (use_ddp_overlap and not is_last_mb and ddp_sit_active is not None)
+                        else contextlib.nullcontext()
+                    )
+                    vreg_sync_ctx = (
+                        ddp_vreg_active.no_sync()
+                        if (use_ddp_overlap and not is_last_mb and ddp_vreg_active is not None and not in_warmup)
+                        else contextlib.nullcontext()
+                    )
+                    head_sync_ctx = (
+                        ddp_head_c.no_sync()
+                        if (use_ddp_overlap and not is_last_mb and mode == "stage2a" and isinstance(ddp_head_c, DDP))
+                        else contextlib.nullcontext()
+                    )
 
-                    # Shared Flow Matching noise & timesteps
-                    t_b = torch.rand((micro_bs,), device=dev, dtype=torch.float32)
-                    t_img = t_b.view(-1, 1, 1, 1)
-                    t_cls = t_b.view(-1, 1)
-                    eps_x = torch.randn_like(z0_b)
-                    eps_c = torch.randn_like(c0)
-                    x_t = (1.0 - t_img) * z0_b + t_img * eps_x
-                    c_t = (1.0 - t_cls) * c0 + t_cls * eps_c
-                    v_x_tgt = eps_x - z0_b
-
-                    l_img_val = l_sem_val = l_repa_val = 0.0
-                    if mode == "stage2a":
-                        # Head-only fast path: trunk under no_grad, skips projectors[0], final_layer.linear, unpatchify!
-                        v_c_tgt = eps_c - c0
-                        with torch.autocast("cuda", dtype=torch.bfloat16):
-                            v_c = raw_model.forward_cls_only(x_t, t_b, y_b, c_t)
-                        loss_sem = ((v_c.float() - v_c_tgt) ** 2).mean()
-                        loss = loss_sem
-                        l_sem_val = float(loss_sem.item())
-                    elif mode == "stage1_nolsem_sc":
-                        # Zero L_sem: skips final_linear_cls, eps_c - c0, and L_sem completely!
-                        with torch.autocast("cuda", dtype=torch.bfloat16):
-                            v_img, h_proj = fwd_nocls(x_t, t_b, y_b, c_t)
-                        loss_img = ((v_img.float() - v_x_tgt) ** 2).mean()
-                        loss_repa = -(F.normalize(h_proj.float(), dim=-1) * h_patch_norm).sum(dim=-1).mean()
-                        loss = loss_img + args.lam_repa * loss_repa
-                        l_img_val, l_repa_val = float(loss_img.item()), float(loss_repa.item())
-                    elif mode == "stage1_nolsem_sc_norepa_dino":
+                    with sit_sync_ctx, vreg_sync_ctx, head_sync_ctx:
                         if in_warmup:
-                            with torch.autocast("cuda", dtype=torch.bfloat16):
-                                v_img, h_proj = fwd_nocls(x_t, t_b, y_b, c_t)
+                            # Physically skip vreg_tail fwd & bwd during warmup!
+                            c0 = h_cls_f_f32.detach()
+                            raw_rms_b = ref_rms_b = h_cls_f_f32.pow(2).mean(-1).sqrt()
+                            cos_b = torch.ones_like(raw_rms_b)
+                        elif mode in ("stage2a", "stage2b"):
+                            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+                                u_cur, _ = vreg_tail(h7)
+                            c0, raw_rms_b, ref_rms_b = apply_reference_rms_constraint(u_cur.float(), h_cls_f_f32, eps=1e-6)
+                            c0 = c0.detach()
+                            cos_b = F.cosine_similarity(c0, h_cls_f_f32, dim=-1)
                         else:
-                            # Run 3 post-warmup: 1 single backward(), strictly 0.000 REPA grad to DINO!
-                            with torch.autocast("cuda", dtype=torch.bfloat16):
-                                cond_shared = raw_model.embed_cond(t_b, y_b)
-                                v_img = fwd_noproj_nocls(x_t, t_b, y_b, c_t, cond_shared)
-                                h_proj = fwd_repa_only(x_t, t_b, y_b, c_t.detach(), cond_shared)
-                        loss_img = ((v_img.float() - v_x_tgt) ** 2).mean()
-                        loss_repa = -(F.normalize(h_proj.float(), dim=-1) * h_patch_norm).sum(dim=-1).mean()
-                        loss = loss_img + args.lam_repa * loss_repa
-                        l_img_val, l_repa_val = float(loss_img.item()), float(loss_repa.item())
-                    else:  # coreg_full_sc or stage2b
-                        v_c_tgt = eps_c - c0
-                        with torch.autocast("cuda", dtype=torch.bfloat16):
-                            v_img, v_c, h_proj = fwd_full(x_t, t_b, y_b, c_t)
-                        loss_img = ((v_img.float() - v_x_tgt) ** 2).mean()
-                        loss_sem = ((v_c.float() - v_c_tgt) ** 2).mean()
-                        loss_repa = -(F.normalize(h_proj.float(), dim=-1) * h_patch_norm).sum(dim=-1).mean()
-                        loss = loss_img + args.beta * loss_sem + args.lam_repa * loss_repa
-                        l_img_val, l_sem_val, l_repa_val = float(loss_img.item()), float(loss_sem.item()), float(loss_repa.item())
+                            # Post-warmup co-evolution (1 fwd / 1 bwd, skips log_sigma_head completely!)
+                            assert fwd_vreg_exec is not None
+                            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+                                u_cur, _ = fwd_vreg_exec(h7)
+                            c0, raw_rms_b, ref_rms_b = apply_reference_rms_constraint(u_cur.float(), h_cls_f_f32, eps=1e-6)
+                            cos_b = F.cosine_similarity(c0.detach(), h_cls_f_f32, dim=-1)
 
-                    (loss * scale_mb).backward()
-                    acc_img += l_img_val * scale_mb
-                    acc_sem += l_sem_val * scale_mb
-                    acc_repa += l_repa_val * scale_mb
-                    acc_tot += float(loss.item()) * scale_mb
-                    acc_raw_rms += float(raw_rms_b.detach().mean().item()) * scale_mb
-                    acc_norm_rms += float(c0.detach().pow(2).mean(-1).sqrt().mean().item()) * scale_mb
-                    acc_ref_rms += float(ref_rms_b.detach().mean().item()) * scale_mb
-                    acc_cos += float(cos_b.detach().mean().item()) * scale_mb
-                    acc_mef += mean_energy_frac(c0) * scale_mb
+                        if want_log and is_last_mb:
+                            last_c0_for_mef = c0.detach()
+
+                        # Shared Flow Matching noise & timesteps
+                        t_b = torch.rand((micro_bs,), device=dev, dtype=torch.float32)
+                        t_img = t_b.view(-1, 1, 1, 1)
+                        t_cls = t_b.view(-1, 1)
+                        eps_x = torch.randn_like(z0_b)
+                        eps_c = torch.randn_like(c0)
+                        x_t = (1.0 - t_img) * z0_b + t_img * eps_x
+                        c_t = (1.0 - t_cls) * c0 + t_cls * eps_c
+                        v_x_tgt = eps_x - z0_b
+
+                        l_img_t = l_sem_t = l_repa_t = zero_t
+                        if mode == "stage2a":
+                            assert fwd_cls_trunk is not None and ddp_head_c is not None
+                            v_c_tgt = eps_c - c0
+                            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+                                h_cls_mod = fwd_cls_trunk(x_t, t_b, y_b, c_t)
+                                v_c = ddp_head_c(h_cls_mod)
+                            loss_sem = ((v_c.float() - v_c_tgt) ** 2).mean()
+                            loss = loss_sem
+                            l_sem_t = loss_sem.detach()
+                        elif mode in ("stage1_nolsem_sc", "stage1_nolsem_sc_norepa_dino"):
+                            # Zero L_sem: skips final_linear_cls, eps_c - c0, and L_sem completely!
+                            # Run 3 post-warmup uses Run3CombinedWrapper (shared x_tok & cond, 1 bwd, 0.0 REPA->DINO)!
+                            assert fwd_sit_exec is not None and h_patch_norm is not None
+                            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+                                v_img, h_proj = fwd_sit_exec(x_t, t_b, y_b, c_t)
+                            loss_img = ((v_img.float() - v_x_tgt) ** 2).mean()
+                            loss_repa = -(F.normalize(h_proj.float(), dim=-1) * h_patch_norm).sum(dim=-1).mean()
+                            loss = loss_img + args.lam_repa * loss_repa
+                            l_img_t, l_repa_t = loss_img.detach(), loss_repa.detach()
+                        else:  # coreg_full_sc or stage2b
+                            assert fwd_sit_exec is not None and h_patch_norm is not None
+                            v_c_tgt = eps_c - c0
+                            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+                                v_img, v_c, h_proj = fwd_sit_exec(x_t, t_b, y_b, c_t)
+                            loss_img = ((v_img.float() - v_x_tgt) ** 2).mean()
+                            loss_sem = ((v_c.float() - v_c_tgt) ** 2).mean()
+                            loss_repa = -(F.normalize(h_proj.float(), dim=-1) * h_patch_norm).sum(dim=-1).mean()
+                            loss = loss_img + args.beta * loss_sem + args.lam_repa * loss_repa
+                            l_img_t, l_sem_t, l_repa_t = loss_img.detach(), loss_sem.detach(), loss_repa.detach()
+
+                        (loss * scale_mb).backward()
+
+                    with torch.no_grad():
+                        acc_t["img"].add_(l_img_t, alpha=scale_mb)
+                        acc_t["sem"].add_(l_sem_t, alpha=scale_mb)
+                        acc_t["repa"].add_(l_repa_t, alpha=scale_mb)
+                        acc_t["tot"].add_(loss.detach(), alpha=scale_mb)
+                        acc_t["raw_rms"].add_(raw_rms_b.detach().mean(), alpha=scale_mb)
+                        acc_t["norm_rms"].add_(c0.detach().pow(2).mean(-1).sqrt().mean(), alpha=scale_mb)
+                        acc_t["ref_rms"].add_(ref_rms_b.detach().mean(), alpha=scale_mb)
+                        acc_t["cos"].add_(cos_b.detach().mean(), alpha=scale_mb)
                 break
             except torch.cuda.OutOfMemoryError:
                 opt.zero_grad(set_to_none=True)
@@ -826,20 +901,14 @@ def main() -> None:
                 log(f"[OOM backoff] micro_bs {micro_bs} -> {new_mb} at step {cur_step}", is_main)
                 micro_bs = new_mb
 
-        # Sync gradients across ranks (exact global batch mean)
+        # Sync gradients manually ONLY when --no-ddp-overlap fallback is requested
         active_params = sit_trainable + (dino_trainable if not in_warmup else [])
-        if is_ddp:
+        if is_ddp and not use_ddp_overlap:
             allreduce_mean_grads_(active_params, world)
 
-        # Separate grad norms for monitoring + clip
-        gn_sit = float(torch.nn.utils.clip_grad_norm_(sit_trainable, 1.0).item()) if sit_trainable else 0.0
-        gn_dino = float(torch.nn.utils.clip_grad_norm_(dino_trainable, 1.0).item()) if (dino_trainable and not in_warmup) else 0.0
-        if not (math.isfinite(acc_tot) and math.isfinite(gn_sit) and math.isfinite(gn_dino)):
-            if is_main:
-                (run_dir / "nonfinite_failure.json").write_text(
-                    json.dumps({"step": cur_step, "loss": acc_tot, "gn_sit": gn_sit, "gn_dino": gn_dino}, indent=2)
-                )
-            raise RuntimeError(f"Non-finite loss/grad at step {cur_step}: loss={acc_tot} gn_sit={gn_sit} gn_dino={gn_dino}")
+        # Keep clip_grad_norm_ tensors on GPU (no .item() sync except on want_log steps!)
+        gn_sit_t = torch.nn.utils.clip_grad_norm_(sit_trainable, 1.0, foreach=True) if sit_trainable else zero_t
+        gn_dino_t = torch.nn.utils.clip_grad_norm_(dino_trainable, 1.0, foreach=True) if (dino_trainable and not in_warmup) else zero_t
 
         opt.step()
         update_ema()
@@ -853,23 +922,33 @@ def main() -> None:
             assert vreg_opt_entries == 0, f"vreg_tail AdamW state not empty after warmup: {vreg_opt_entries}"
             log(f"[audit warmup end {cur_step}] vreg_tail diff=0.0, AdamW entries=0 OK", is_main)
 
-        if cur_step % args.log_every == 0 or cur_step == args.stop_step:
+        if want_log:
+            gn_sit = float(gn_sit_t.item())
+            gn_dino = float(gn_dino_t.item())
+            vals = {k: float(acc_t[k].item()) for k in acc_keys}
+            if not (math.isfinite(vals["tot"]) and math.isfinite(gn_sit) and math.isfinite(gn_dino)):
+                if is_main:
+                    (run_dir / "nonfinite_failure.json").write_text(
+                        json.dumps({"step": cur_step, "loss": vals["tot"], "gn_sit": gn_sit, "gn_dino": gn_dino}, indent=2)
+                    )
+                raise RuntimeError(f"Non-finite loss/grad at step {cur_step}: loss={vals['tot']} gn_sit={gn_sit} gn_dino={gn_dino}")
+            mef_b = mean_energy_frac(last_c0_for_mef) if last_c0_for_mef is not None else 0.0
             now = time.time()
             sps = steps_since_log / max(now - t_last_log, 1e-6)
             vram = torch.cuda.max_memory_allocated(dev) / (1024**3) if dev.type == "cuda" else 0.0
             if is_main:
                 with open(csv_p, "a", newline="") as f:
                     csv.writer(f).writerow([
-                        cur_step, mode, round(acc_img, 5), round(acc_sem, 5), round(acc_repa, 5), round(acc_tot, 5),
-                        round(gn_sit, 4), round(gn_dino, 4), round(acc_raw_rms, 4), round(acc_norm_rms, 4), round(acc_ref_rms, 4),
-                        round(acc_mef, 5), round(acc_cos, 4), micro_bs, round(sps, 3), round(now - t_start, 1), round(vram, 2),
+                        cur_step, mode, round(vals["img"], 5), round(vals["sem"], 5), round(vals["repa"], 5), round(vals["tot"], 5),
+                        round(gn_sit, 4), round(gn_dino, 4), round(vals["raw_rms"], 4), round(vals["norm_rms"], 4), round(vals["ref_rms"], 4),
+                        round(mef_b, 5), round(vals["cos"], 4), micro_bs, round(sps, 3), round(now - t_start, 1), round(vram, 2),
                     ])
                 if state_dir:
                     (state_dir / f"{args.run_name}.alive").touch()
                 log(
-                    f"[{args.run_name}] {cur_step:>6d}/{args.stop_step} img={acc_img:.4f} sem={acc_sem:.4f} "
-                    f"repa={acc_repa:.4f} gn={gn_sit:.2f}/{gn_dino:.2f} rms={acc_raw_rms:.3f}/{acc_norm_rms:.3f} "
-                    f"mEf={acc_mef:.4f} cos={acc_cos:.3f} mb={micro_bs} {sps:.2f} it/s vram={vram:.1f}G",
+                    f"[{args.run_name}] {cur_step:>6d}/{args.stop_step} img={vals['img']:.4f} sem={vals['sem']:.4f} "
+                    f"repa={vals['repa']:.4f} gn={gn_sit:.2f}/{gn_dino:.2f} rms={vals['raw_rms']:.3f}/{vals['norm_rms']:.3f} "
+                    f"mEf={mef_b:.4f} cos={vals['cos']:.3f} mb={micro_bs} {sps:.2f} it/s vram={vram:.1f}G",
                     is_main,
                 )
             t_last_log = now
