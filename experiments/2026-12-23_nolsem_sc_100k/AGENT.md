@@ -12,7 +12,7 @@ Reference baselines (`SiT-B/2`, ImageNet-256, `SDE-250 FID-50K` @ `100K`):
 
 | Command (`run.sh <exp>`) | Key | Backbone | Steps | Objective / Gradient Routing | Stage 2 Branches |
 |---|---|---|---|---|---|
-| `run1_b` | `R1B` | `SiT-B/2` | **`50K → 100K`** (resumes `p17v2_stage1_0050000.pt`) | `No-L_sem + SC` (1 fwd / 1 bwd; indirect `L_REPA → DINO` allowed) | `2A`, `2B` (`105K/110K/115K`, `β=0.03`), `2B-hi` (`110K`, `β=0.10`), `2C` (`500K` flow prior) |
+| `run1_b` | `R1B` | `SiT-B/2` | **`0 → 100K`** (from scratch; optional `RESUME_P17=1` resumes `50K`) | `No-L_sem + SC` (1 fwd / 1 bwd; indirect `L_REPA → DINO` allowed) | `2A`, `2B` (`105K/110K/115K`, `β=0.03`), `2B-hi` (`110K`, `β=0.10`), `2C` (`500K` flow prior) |
 | `run1_xl` | `R1XL` | `SiT-XL/2` | **`0 → 100K`** | Same `No-L_sem + SC` design on `XL/2` (`depth=28, hidden=1152, heads=16, encoder_depth=8`) | `2A`, `2B` (`105K/110K/115K`, `β=0.03`), `2B-hi` (`110K`, `β=0.10`), `2C` |
 | `run2_full_sc_b` | `R2B` | `SiT-B/2` | **`0 → 100K`** | Control: exact `CoREG-Full` (`L_img + 0.03*L_sem + 0.5*L_REPA`) **+ per-sample `SC`** (`L_sem` flows into DINO) | None (already has trained `head_c`) |
 | `run3_norepa_b` | `R3B` | `SiT-B/2` | **`0 → 100K`** | Same as `run1_b` from scratch **EXCEPT `L_REPA → DINO == 0.000`** (both direct & indirect blocked in **1 single `backward()`**) | `2A`, `2B` (`105K/110K/115K`, `β=0.03`), `2B-hi` (`110K`, `β=0.10`), `2C` |
@@ -31,7 +31,7 @@ We **NEVER** multiply an unused loss term by `0`. Disabled computation paths are
 
 | Phase / Run | What Is Physically Skipped | Mechanism |
 |---|---|---|
-| Warmup `0→5K` (`R1XL`, `R2B`, `R3B`) | `vreg_tail` fwd + bwd + AdamW state | `mu_f = h_cls_f.detach()` directly from frozen `repa_tail`; `vreg_tail` AdamW entries `== 0`, diff `== 0.0` asserted at step `5,000` |
+| Warmup `0→5K` (`R1B`, `R1XL`, `R2B`, `R3B`) | `vreg_tail` fwd + bwd + AdamW state | `mu_f = h_cls_f.detach()` directly from frozen `repa_tail`; `vreg_tail` AdamW entries `== 0`, diff `== 0.0` asserted at step `5,000` |
 | Stage 1 (`R1B`, `R1XL`, `R3B`) | `final_linear_cls`, `eps_c - c0`, `L_sem`, `norm_final`/`modulate` on CLS token | `FastREGSiT.forward(..., compute_v_cls=False)` slices `h[:, 1:]` BEFORE `final_layer.norm_final`; `head_c` checksum `== 0.0` asserted |
 | All runs (`FastAdaptiveDINOTail`) | `log_sigma_head`, variational noise, `tau * log_sigma`, double-backward | `log_sigma_head` kept frozen in `state_dict` solely for `strict=True` parity with `P17v2` / `P2.2`, **never invoked in `forward()`** |
 | Run 3 post-warmup (`1` single `backward()`) | Main pass skips `projectors[0]` & `final_linear_cls`; REPA pass skips `blocks[k:]`, `final_layer`, `unpatchify`, `final_linear_cls` | Shared `cond = embed_cond(t, y)` (identical CFG dropout mask!); `forward_repa_only(x_t, t, y, c_t.detach(), cond)` runs ONLY blocks `0..3` (`33%` of `B/2`) -> strictly `0.000` REPA grad leak to DINO |
@@ -70,12 +70,12 @@ Set `export ROOT=/path/to/existing_root`. All heavy read-only files (`in1k_wds`,
 python3 -m pip install 'huggingface_hub>=0.27,<1'
 python3 fetch_assets.py "$ROOT"
 ```
-**Important note about `P17v2` `50K` checkpoint:**
-`run1_b` resumes from `$ROOT/refs/p17v2_stage1_0050000.pt` (`LamTNguyen/m2-cont-probe-100k-150k :: runs/p17v2_2stage_nolsem_sc_0to50k/checkpoints/stage1_0050000.pt`). If `P17v2` is still finishing its `50K` run when you fetch assets, `fetch_assets.py` prints a non-fatal warning and keeps going — you can immediately start `run2_full_sc_b`, `run3_norepa_b`, and `run1_xl`! Once `P17v2` uploads `stage1_0050000.pt`, simply run:
+**Optional `P17v2` `50K` resume for `run1_b`:**
+By default, `run1_b` trains **from scratch `0 → 100K`** (zero dependency on `P17v2`). If you ever want to resume from `P17v2`'s `50K` checkpoint instead once it finishes on HF:
 ```bash
 python3 fetch_assets.py "$ROOT" --only p17v2
+RESUME_P17=1 ROOT="$ROOT" bash run.sh run1_b
 ```
-*(Or override with `ALLOW_SCRATCH=1 bash run.sh run1_b` only if explicitly instructed to train Run 1 from step 0.)*
 
 ### 4.3 Optional Held-Out Validation Override for Oracle
 `prepare_caches.py` automatically creates 100%-offline `in1k_bal_5k.pt` and `oracle_bal_10k.pt` from `$DATA_DIR` (`in1k_wds`). If you have a held-out ImageNet-1K val subset formatted as `{"rgb224_u8": uint8[10000,3,224,224], "y": int64[10000]}` ordered `y = idx % 1000`, drop it at `$ROOT/eval_assets/in1k_val_10k_bal.pt` and `eval_unified.py oracle-prep` will prefer it automatically.
@@ -91,7 +91,7 @@ python3 fetch_assets.py "$ROOT" --only p17v2
 | **2. Smoke Test** | `ROOT=$ROOT bash run.sh run3_norepa_b test` | 1 GPU | ~3–5 min (20 steps + Stage 2 + tiny eval + REPORT.md) |
 | **3. Run 2** | `ROOT=$ROOT bash run.sh run2_full_sc_b` | 1–4 GPUs | **Watch `mEf` densely at `5K–15K`!** Stop early only if instructed (use `COLLAPSE_ALERT` log) |
 | **4. Run 3** | `ROOT=$ROOT bash run.sh run3_norepa_b` | 2–4 GPUs | `0→100K` (~1.15× Run 1 step time due to 4-block REPA pass) + Stage 2 + eval |
-| **5. Run 1** | `ROOT=$ROOT bash run.sh run1_b` | 1–4 GPUs | `50K→100K` (~half cost of scratch!) + Stage 2 + eval |
+| **5. Run 1** | `ROOT=$ROOT bash run.sh run1_b` | 1–4 GPUs | `0→100K` from scratch (baseline `No-L_sem + SC`, fastest 1-fwd/1-bwd path) + Stage 2 + eval |
 | **6. Run 1-XL** | `ROOT=$ROOT bash run.sh run1_xl` | 4–8 GPUs | `0→100K` on `SiT-XL/2` (~4–5× `B/2` step time; auto microbatch `32` on 80GB) |
 
 ### Slurm Example

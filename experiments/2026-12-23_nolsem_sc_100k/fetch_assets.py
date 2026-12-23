@@ -9,7 +9,7 @@ wheels, repos, models, ADM files, and 100K reference ckpt are reused automatical
     python3 fetch_assets.py /big/disk/coreg_root
     python3 fetch_assets.py /big/disk/coreg_root --only p17v2   # re-fetch once P17v2 50K uploads
 
-Parts: wheels, repos, models, adm, eval, refs, p17v2, data.
+Parts: wheels, repos, models, adm, eval, refs, data (optional: p17v2).
 """
 from __future__ import annotations
 
@@ -141,7 +141,7 @@ def p17v2(root: Path) -> None:
         print(
             f"[p17v2] WARNING: {repo}::{remote_name} not available yet ({type(e).__name__}: {e}).\n"
             f"        Once P17v2 finishes 50K, re-run: python3 fetch_assets.py {root} --only p17v2\n"
-            f"        (Or start Run 1 fresh from 0->100K with ALLOW_SCRATCH=1 bash run.sh run1_b)",
+            f"        (Note: run1_b trains fresh from 0->100K by default; pass RESUME_P17=1 only to resume from 50K.)",
             flush=True,
         )
 
@@ -189,7 +189,7 @@ def write_manifest(root: Path) -> None:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("root", type=Path)
-    ap.add_argument("--only", default="wheels,repos,models,adm,eval,refs,p17v2,data")
+    ap.add_argument("--only", default="wheels,repos,models,adm,eval,refs,data")
     ap.add_argument("--workers", type=int, default=4)
     a = ap.parse_args()
     a.root.mkdir(parents=True, exist_ok=True)

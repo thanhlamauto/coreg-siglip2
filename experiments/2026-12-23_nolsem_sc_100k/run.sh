@@ -44,7 +44,7 @@ EXP="${1:-}"; WHAT="${2:-all}"
 [[ "$WHAT" =~ ^(all|train|stage2|eval|test)$ ]] || usage
 
 case "$EXP" in
-  run1_b)         KEY=R1B  NAME=run1_nolsem_sc_b    ARCH=B  S1_MODE=stage1_nolsem_sc            HAS_S2=1 INIT_P17=1 ;;
+  run1_b)         KEY=R1B  NAME=run1_nolsem_sc_b    ARCH=B  S1_MODE=stage1_nolsem_sc            HAS_S2=1 INIT_P17=0 ;;
   run1_xl)        KEY=R1XL NAME=run1_nolsem_sc_xl   ARCH=XL S1_MODE=stage1_nolsem_sc            HAS_S2=1 INIT_P17=0 ;;
   run2_full_sc_b) KEY=R2B  NAME=run2_coreg_full_sc_b ARCH=B S1_MODE=coreg_full_sc               HAS_S2=0 INIT_P17=0 ;;
   run3_norepa_b)  KEY=R3B  NAME=run3_norepa_dino_b  ARCH=B  S1_MODE=stage1_nolsem_sc_norepa_dino HAS_S2=1 INIT_P17=0 ;;
@@ -94,13 +94,12 @@ prepare_caches() {
 
 run_stage1() {
   local init_p=""
-  if (( INIT_P17 == 1 )) && [[ "$WHAT" != test ]]; then
+  if [[ "$EXP" == "run1_b" && "${RESUME_P17:-0}" == "1" && "$WHAT" != test ]]; then
     if [[ -f "$REF_DIR/p17v2_stage1_0050000.pt" ]]; then
       init_p="$REF_DIR/p17v2_stage1_0050000.pt"
-    elif [[ "${ALLOW_SCRATCH:-0}" == "1" ]]; then
-      echo "[$EXP] ALLOW_SCRATCH=1: starting fresh 0->100K without P17v2 50K ckpt."
+      echo "[$EXP] RESUME_P17=1: resuming from $init_p (50K->100K)."
     else
-      die "Missing $REF_DIR/p17v2_stage1_0050000.pt. Run 'python3 fetch_assets.py $ROOT --only p17v2' once P17v2 finishes 50K, or set ALLOW_SCRATCH=1."
+      die "RESUME_P17=1 set but missing $REF_DIR/p17v2_stage1_0050000.pt. Run 'python3 fetch_assets.py $ROOT --only p17v2' first."
     fi
   fi
   echo "[$EXP] Stage 1 ($S1_MODE, arch=$ARCH) on GPUs $TRAIN_GPUS -> $WORK/$NAME/stage1"

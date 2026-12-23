@@ -11,7 +11,7 @@ from pathlib import Path
 OUT = Path(os.environ.get("OUT", Path(__file__).resolve().parent / "workdir" / "out_20261223"))
 WORK = Path(os.environ.get("WORK", Path(__file__).resolve().parent / "workdir" / "work_20261223"))
 RUNS = {
-    "R1B": ("run1_nolsem_sc_b", "Run 1 — SiT-B/2 No-L_sem + SC (50K→100K from P17v2)"),
+    "R1B": ("run1_nolsem_sc_b", "Run 1 — SiT-B/2 No-L_sem + SC (0→100K)"),
     "R1XL": ("run1_nolsem_sc_xl", "Run 1-XL — SiT-XL/2 No-L_sem + SC (0→100K)"),
     "R2B": ("run2_coreg_full_sc_b", "Run 2 — SiT-B/2 CoREG-Full + SC (0→100K)"),
     "R3B": ("run3_norepa_dino_b", "Run 3 — SiT-B/2 No-L_sem + SC + No-REPA-to-DINO (0→100K)"),

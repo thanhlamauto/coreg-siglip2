@@ -18,7 +18,7 @@ ROOT="$ROOT" bash run.sh setup
 ROOT="$ROOT" bash run.sh selftest
 
 # 4. Run experiments (auto power-of-2 DDP + auto microbatch + Stage 2 + parallel eval queue)
-ROOT="$ROOT" bash run.sh run1_b          # SiT-B/2, 50K->100K from P17v2 + Stage 2A/2B/2B-hi/2C + eval
+ROOT="$ROOT" bash run.sh run1_b          # SiT-B/2, 0->100K from scratch + Stage 2A/2B/2B-hi/2C + eval
 ROOT="$ROOT" bash run.sh run1_xl         # SiT-XL/2, 0->100K + Stage 2A/2B/2B-hi/2C + eval
 ROOT="$ROOT" bash run.sh run2_full_sc_b  # SiT-B/2, CoREG-Full + SC, 0->100K + eval
 ROOT="$ROOT" bash run.sh run3_norepa_b   # SiT-B/2, No-L_sem + SC + No-REPA-to-DINO (1 bwd), 0->100K + Stage 2 + eval
