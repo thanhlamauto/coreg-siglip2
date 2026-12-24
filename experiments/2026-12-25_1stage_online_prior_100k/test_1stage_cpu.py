@@ -14,6 +14,7 @@ Tests:
 from __future__ import annotations
 
 import copy
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -35,6 +36,7 @@ from online_prior import (  # noqa: E402
     sample_prior_euler,
 )
 from train_1stage_online import _decode_moments_to_z0  # noqa: E402
+from eval_unified import _shard_bounds  # noqa: E402
 import jobs_20261225  # noqa: E402
 
 
@@ -201,6 +203,67 @@ def test_moments_decode_std_not_logvar() -> None:
     print(f"[PASS] [mean, std] latent decode (emp_std={emp_std:.5f}) OK")
 
 
+def test_sharding_bounds_and_xl_dag() -> None:
+    for n, bs, ms_list in ((50_000, 250, (1, 2, 4, 8)), (64, 16, (1, 2, 4))):
+        for ms in ms_list:
+            cur = 0
+            for k in range(ms):
+                s0, s1 = _shard_bounds(n, ms, k, bs)
+                assert s0 == cur, f"Gap/overlap at n={n} ms={ms} k={k}: expected {cur}, got {s0}"
+                if s1 > s0:
+                    assert s0 % bs == 0, f"Shard start {s0} not aligned to batch={bs}"
+                cur = s1
+            assert cur == n, f"Shards ended at {cur} != {n}"
+
+    old_es = os.environ.get("EVAL_SHARDS")
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            w = Path(td)
+            for nm in ("online_13m_b", "online_13m_xl"):
+                (w / nm / "checkpoints").mkdir(parents=True, exist_ok=True)
+                (w / nm / "checkpoints" / "0050000.pt").touch()
+                (w / nm / "checkpoints" / "0100000.pt").touch()
+            jobs_20261225.WORK = w
+            jobs_20261225.OUT = w / "out"
+
+            os.environ["EVAL_SHARDS"] = "1"
+            jb = jobs_20261225.build_jobs("O1B")
+            assert len(jb) == 26, f"Expected 26 O1B jobs, got {len(jb)}"
+            jb_ids = {j["id"] for j in jb}
+            for j in jb:
+                for d in j.get("deps", []):
+                    assert d in jb_ids, f"Missing O1B dep {d} for {j['id']}"
+
+            jxl1 = jobs_20261225.build_jobs("O1XL")
+            assert len(jxl1) == 7, f"Expected 7 O1XL jobs (EVAL_SHARDS=1), got {len(jxl1)}"
+            jxl1_ids = {j["id"] for j in jxl1}
+            assert len(jxl1_ids) == 7
+            for j in jxl1:
+                for d in j.get("deps", []):
+                    assert d in jxl1_ids, f"Missing O1XL(1) dep {d} for {j['id']}"
+
+            os.environ["EVAL_SHARDS"] = "8"
+            jxl8 = jobs_20261225.build_jobs("O1XL")
+            assert len(jxl8) == 47, f"Expected 47 O1XL jobs (EVAL_SHARDS=8), got {len(jxl8)}"
+            jxl8_ids = {j["id"] for j in jxl8}
+            assert len(jxl8_ids) == 47
+            merges = [j for j in jxl8 if j.get("merge_shards") == 8]
+            assert len(merges) == 5, f"Expected 5 merge jobs, got {len(merges)}"
+            for mj in merges:
+                assert len(mj["deps"]) == 8, f"Merge job {mj['id']} has {len(mj['deps'])} deps != 8"
+                for d in mj["deps"]:
+                    assert d in jxl8_ids
+            for j in jxl8:
+                for d in j.get("deps", []):
+                    assert d in jxl8_ids, f"Missing O1XL(8) dep {d} for {j['id']}"
+    finally:
+        if old_es is None:
+            os.environ.pop("EVAL_SHARDS", None)
+        else:
+            os.environ["EVAL_SHARDS"] = old_es
+    print("[PASS] sharding bounds & O1B (26) / O1XL (7@1, 47@8) DAG validated")
+
+
 if __name__ == "__main__":
     test_exact_param_count()
     test_zero_gradient_leak()
@@ -208,4 +271,5 @@ if __name__ == "__main__":
     test_sampling_cfg_val_loss_and_ckpt()
     test_job_dag()
     test_moments_decode_std_not_logvar()
+    test_sharding_bounds_and_xl_dag()
     print("ALL 1-STAGE ONLINE PRIOR CPU TESTS PASSED!")

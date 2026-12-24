@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
 import gc
 import json
 import math
@@ -100,17 +101,36 @@ def _load_sit_from_ckpt(ckpt_path: Path, repa_dir: str, dev: torch.device, head_
     return m, arch, step
 
 
+def _shard_bounds(n: int, num_shards: int, shard_idx: int, batch: int) -> tuple[int, int]:
+    assert num_shards >= 1 and 0 <= shard_idx < num_shards
+    n_batches = math.ceil(n / batch)
+    b0 = (n_batches * shard_idx) // num_shards
+    b1 = (n_batches * (shard_idx + 1)) // num_shards
+    return min(b0 * batch, n), min(b1 * batch, n)
+
+
 def _run_adm(adm_python: str, gd_dir: str, adm_dir: str, cache_dir: str, samples_npz: Path) -> dict[str, float]:
     ev_py = str(Path(gd_dir) / "evaluations" / "evaluator.py")
     ref = str(Path(adm_dir) / "VIRTUAL_imagenet256_labeled.npz")
     env = dict(os.environ)
     if env.get("ADM_LD_LIBRARY_PATH"):
         env["LD_LIBRARY_PATH"] = env["ADM_LD_LIBRARY_PATH"]
-    p = subprocess.run(
-        [adm_python, str(HERE / "adm_cached.py"), ev_py, ref, str(samples_npz), cache_dir],
-        cwd=adm_dir, capture_output=True, text=True, env=env,
-    )
+    cmd = [adm_python, str(HERE / "adm_cached.py"), ev_py, ref, str(samples_npz), cache_dir]
+    p = subprocess.run(cmd, cwd=adm_dir, capture_output=True, text=True, env=env)
     out = p.stdout + "\n" + p.stderr
+    cuda_markers = ("CUDA_ERROR", "Failed to launch", "CUDNN", "cublas")
+    if p.returncode != 0 and env.get("CUDA_VISIBLE_DEVICES") != "" and any(m in out for m in cuda_markers):
+        log(f"[warn] GPU ADM failed with CUDA error; retrying on CPU with fcntl lock: {samples_npz.name}")
+        cpu_env = dict(env, CUDA_VISIBLE_DEVICES="")
+        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+        lock_p = Path(cache_dir) / ".adm_cpu.lock"
+        with open(lock_p, "a+") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                p = subprocess.run(cmd, cwd=adm_dir, capture_output=True, text=True, env=cpu_env)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        out = p.stdout + "\n" + p.stderr
     if p.returncode != 0:
         raise RuntimeError(f"ADM failed rc={p.returncode}: {out[-2000:]}")
     res: dict[str, float] = {}
@@ -207,7 +227,80 @@ def cmd_fid(a: argparse.Namespace) -> None:
         return
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    out_dir = Path(a.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shard_dir = out_dir / "shards"
+    batch = int(a.batch)
+
+    if a.merge_shards > 0:
+        all_y = np.arange(a.n, dtype=np.int64) % 1000
+        for sv, nfe in todo:
+            stem = f"{a.tag}_{sv}{nfe}_a{alpha:g}_{a.guidance}_w{a.cfg_scale:g}_n{a.n}"
+            shard_paths = [shard_dir / f"{stem}_s{k}of{a.merge_shards}.npz" for k in range(a.merge_shards)]
+            missing = [str(sp) for sp in shard_paths if not sp.is_file()]
+            if missing:
+                raise FileNotFoundError(f"Missing shards for {stem}: {missing}")
+            img_parts: list[np.ndarray] = []
+            c_parts: list[np.ndarray] = []
+            sampling_s_list: list[float] = []
+            ck_step = 0
+            actual_nfe = 0
+            for k, sp in enumerate(shard_paths):
+                with np.load(sp) as z:
+                    img_parts.append(z["arr_0"])
+                    c_parts.append(z["c"])
+                    sampling_s_list.append(float(z["sampling_s"]))
+                    if k == 0:
+                        ck_step = int(z["step"])
+                        actual_nfe = int(z["actual_nfe"])
+            all_imgs = np.concatenate(img_parts, axis=0)
+            c_np = np.concatenate(c_parts, axis=0)
+            assert len(all_imgs) == a.n, f"Merged shard image count {len(all_imgs)} != n={a.n}"
+            sampling_s = max(sampling_s_list) if sampling_s_list else 0.0
+            c_cat = torch.from_numpy(c_np).double()
+            cc = c_cat - c_cat.mean(0, keepdim=True)
+            ev = torch.linalg.eigvalsh(cc.T @ cc / max(len(c_cat) - 1, 1)).clamp_min(0.0)
+            sem_rms = float(c_cat.pow(2).mean().sqrt().item())
+            sem_pr = float(ev.sum() ** 2 / ev.pow(2).sum().clamp_min(1e-12))
+
+            npz_p = out_dir / f"{stem}.npz"
+            np.savez(npz_p, arr_0=all_imgs)
+            t_adm = time.time()
+            adm_res = _run_adm(a.adm_python, a.gd_dir, a.adm_dir, a.adm_cache, npz_p)
+            adm_s = time.time() - t_adm
+            if not a.keep_samples:
+                npz_p.unlink(missing_ok=True)
+                for sp in shard_paths:
+                    sp.unlink(missing_ok=True)
+
+            clip_res = _clip_diversity(all_imgs, all_y, dev) if a.clip_div else {"div_clip_pairdist": "", "div_clip_vendi": ""}
+            row = {
+                "tag": a.tag, "step": ck_step, "n": a.n, "solver": sv, "nfe": nfe, "alpha": alpha,
+                "guidance": a.guidance, "cfg_scale": a.cfg_scale, "head_ema": a.head_ema,
+                "c0_override": ov_label, "actual_nfe": actual_nfe,
+                "fid": round(adm_res["fid"], 4), "sfid": round(adm_res["sfid"], 4), "is": round(adm_res["is"], 4),
+                "precision": round(adm_res["precision"], 4), "recall": round(adm_res["recall"], 4),
+                "div_clip_pairdist": clip_res["div_clip_pairdist"], "div_clip_vendi": clip_res["div_clip_vendi"],
+                "gen_sem_rms": round(sem_rms, 4), "gen_sem_erank_pr": round(sem_pr, 2),
+                "sampling_s": round(sampling_s, 1), "adm_s": round(adm_s, 1), "status": "ok",
+            }
+            csv_p.parent.mkdir(parents=True, exist_ok=True)
+            new_f = not csv_p.is_file()
+            with open(csv_p, "a", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=FID_FIELDS)
+                if new_f:
+                    w.writeheader()
+                w.writerow(row)
+            log(f"  [merge {a.merge_shards}] {a.tag} {sv}:{nfe} a={alpha:g} {a.guidance}(w={a.cfg_scale:g}) n={a.n} -> FID={row['fid']:.2f} sFID={row['sfid']:.2f} P={row['precision']:.3f} R={row['recall']:.3f} Vendi={row['div_clip_vendi']}")
+        return
+
     model, arch, ck_step = _load_sit_from_ckpt(Path(a.checkpoint), a.repa_dir, dev, head_ema=a.head_ema)
+    if a.compile_eval and dev.type == "cuda" and os.environ.get("TORCH_COMPILE_DISABLE", "0") != "1":
+        try:
+            model = torch.compile(model)
+            log(f"[compile-eval] enabled for {arch}")
+        except Exception as e:
+            log(f"[compile-eval] skipped ({e})")
     c0_ov_all = None
     if a.c0_override:
         blob = torch.load(a.c0_override, map_location="cpu", weights_only=True)
@@ -218,11 +311,62 @@ def cmd_fid(a: argparse.Namespace) -> None:
     from diffusers import AutoencoderKL
     vae = AutoencoderKL.from_pretrained(SD_VAE_DEC_REPO, revision=SD_VAE_DEC_REV, use_safetensors=True).to(dev).eval().requires_grad_(False)
 
-    out_dir = Path(a.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    batch = int(a.batch)
     if arch == "XL" and batch > 250:
         batch = 250
+
+    if a.shard_idx >= 0:
+        shard_dir.mkdir(parents=True, exist_ok=True)
+        start_i, end_i = _shard_bounds(a.n, a.num_shards, a.shard_idx, batch)
+        all_y = np.arange(a.n, dtype=np.int64) % 1000
+        for sv, nfe in todo:
+            stem = f"{a.tag}_{sv}{nfe}_a{alpha:g}_{a.guidance}_w{a.cfg_scale:g}_n{a.n}"
+            shard_p = shard_dir / f"{stem}_s{a.shard_idx}of{a.num_shards}.npz"
+            if shard_p.is_file():
+                log(f"[skip] shard exists: {shard_p.name}")
+                continue
+            t0 = time.time()
+            n_local = end_i - start_i
+            shard_imgs = np.empty((n_local, 256, 256, 3), dtype=np.uint8)
+            all_c: list[torch.Tensor] = []
+            actual_nfe = 0
+            for i0 in range(start_i, end_i, batch):
+                i1 = min(i0 + batch, end_i)
+                idx = np.arange(i0, i1, dtype=np.int64)
+                x0 = _make_noise(idx, (4, 32, 32), NOISE_SEED, dev)
+                c0 = _make_noise(idx, (768,), CLS_NOISE_SEED, dev)
+                yb = torch.from_numpy(all_y[i0:i1]).to(dev, dtype=torch.long)
+                ovb = c0_ov_all[i0:i1].to(dev) if c0_ov_all is not None else None
+                if sv == "euler":
+                    xo, co, n_c = euler_guided_sample(vel_pair, x0, c0, yb, nfe, alpha, a.guidance, a.cfg_scale, c0_override=ovb)
+                elif sv == "unipc":
+                    xo, co, n_c = unipc2_guided_sample(vel_pair, x0, c0, yb, nfe, alpha, a.guidance, a.cfg_scale, c0_override=ovb)
+                elif sv == "sde":
+                    xo, co, n_c = sde250_guided_async(vel_pair, x0, c0, yb, 3_456_789 + int(idx[0]), alpha, nfe, a.guidance, a.cfg_scale, c0_override=ovb)
+                else:
+                    raise ValueError(f"Unknown solver: {sv}")
+                actual_nfe = n_c
+                all_c.append(co.float().cpu())
+                with torch.no_grad():
+                    for b0 in range(0, len(xo), 50):
+                        b1 = min(b0 + 50, len(xo))
+                        with torch.autocast("cuda", dtype=torch.float16, enabled=(dev.type == "cuda")):
+                            im = vae.decode(xo[b0:b1].float() / SD_VAE_SCALE).sample
+                        im = ((im.float() + 1.0) * 127.5).clamp(0.0, 255.0).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+                        shard_imgs[(i0 - start_i) + b0:(i0 - start_i) + b1] = im
+            sampling_s = time.time() - t0
+            c_shard = torch.cat(all_c, 0).numpy().astype(np.float32) if all_c else np.empty((0, 768), dtype=np.float32)
+            tmp = shard_p.with_name(f".{shard_p.name}.{os.getpid()}.tmp.npz")
+            np.savez(
+                tmp,
+                arr_0=shard_imgs,
+                c=c_shard,
+                step=np.int64(ck_step),
+                actual_nfe=np.int64(actual_nfe),
+                sampling_s=np.float64(sampling_s),
+            )
+            os.replace(tmp, shard_p)
+            log(f"  [shard {a.shard_idx}/{a.num_shards}] {stem} [{start_i}:{end_i}] ({n_local} imgs) in {sampling_s:.1f}s")
+        return
 
     for sv, nfe in todo:
         t0 = time.time()
@@ -664,6 +808,10 @@ def main() -> None:
     pf.add_argument("--c0-override", default="")
     pf.add_argument("--clip-div", action="store_true")
     pf.add_argument("--batch", type=int, default=500)
+    pf.add_argument("--shard-idx", type=int, default=-1)
+    pf.add_argument("--num-shards", type=int, default=1)
+    pf.add_argument("--merge-shards", type=int, default=0)
+    pf.add_argument("--compile-eval", action="store_true")
     pf.add_argument("--keep-samples", action="store_true")
     pf.add_argument("--csv", required=True)
     pf.add_argument("--out", required=True)

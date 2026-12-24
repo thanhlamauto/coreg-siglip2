@@ -5,19 +5,20 @@ Supports runs:
   O1B  -> online_13m_b  (SiT-B/2, 13.53M Online Detached Prior, Option 1)
   O1XL -> online_13m_xl (SiT-XL/2, 13.53M Online Detached Prior, Option 1)
 
-Evaluates BOTH 50K and 100K checkpoints directly (26 high-signal jobs/run):
-  - 50K (6 jobs, all FID-10K):
-      oracle_prep, export_c0 w=1.0 (+ prior_dist_audit_50k.json),
-      Oracle (Euler-5 a=1), Online Prior w=1.0 (Euler-5 a=1,8; SDE-250 a=1)
-  - 100K (20 jobs):
-      Prep (7): anatomy_100k, oracle_prep, export_c0 10K w in {1, 1.5, 2, 3}
-        (+ prior_dist_audit_100k.json on w=1.0), export_c0 50K w=1.0
-      Oracle (2, FID-10K): Euler-5 a=1, SDE-250 a=1
-      Online Prior w=1.0 (5): Euler-5 a=1,8; SDE-250 a=1,4 (FID-10K);
-        SDE-250 a=1 (FID-50K)
-      Prior-CFG (+0 SiT NFEs, 5, FID-10K): Euler-5 a=1 x w in {1.5, 2, 3};
-        SDE-250 a=1 x w in {1.5, 2}
-      CFG_c (1, FID-10K + --clip-div): Euler-5 a=8 w=2.0 on Online Prior w=1.0
+Evaluates checkpoints directly from the single-stage run:
+  - O1B (SiT-B/2, 26 jobs/run):
+      50K (6 jobs, all FID-10K): oracle_prep, export_c0 w=1.0 (+ audit),
+        Oracle (Euler-5 a=1), Online Prior w=1.0 (Euler-5 a=1,8; SDE-250 a=1)
+      100K (20 jobs): Prep (7), Oracle (2), Online Prior w=1.0 (5, incl. SDE-250 FID-50K),
+        Prior-CFG (5, +0 SiT NFEs), CFG_c (1, + --clip-div)
+  - O1XL (SiT-XL/2, 100K-only, 5 FID-50K cells, multi-GPU sharded via EVAL_SHARDS):
+      Prep (2): export_c0 50K w=1.0, export_c0 50K w=1.5
+      5 FID-50K cells (--compile-eval, bit-exact sharding + merge):
+        1. SDE-250 a=1 (Online Prior w=1.0)
+        2. SDE-250 a=8 (Online Prior w=1.0)
+        3. SDE-250 a=8 (Prior-CFG w=1.5, +0 SiT NFEs)
+        4. Euler-2 a=8 (Online Prior w=1.0)
+        5. Euler-3 a=8 (Online Prior w=1.0)
 """
 from __future__ import annotations
 
@@ -107,6 +108,29 @@ def _oracle_prep(ckpt: Path, out_pt: Path, dev_env: dict[str, str]) -> None:
     )
 
 
+def _append_fid_job_or_sharded(jobs: list[dict[str, Any]], spec: dict[str, Any], num_shards: int) -> None:
+    if num_shards <= 1:
+        jobs.append(spec)
+        return
+    base_id = spec["id"]
+    base_deps = list(spec.get("deps", []))
+    shard_ids: list[str] = []
+    for k in range(num_shards):
+        sid = f"{base_id}_s{k}of{num_shards}"
+        shard_ids.append(sid)
+        sj = dict(spec)
+        sj["id"] = sid
+        sj["deps"] = base_deps
+        sj["shard_idx"] = k
+        sj["num_shards"] = num_shards
+        jobs.append(sj)
+    mj = dict(spec)
+    mj["id"] = f"{base_id}_merge"
+    mj["deps"] = shard_ids
+    mj["merge_shards"] = num_shards
+    jobs.append(mj)
+
+
 def build_jobs(run_key: str) -> list[dict[str, Any]]:
     name, arch = RUN_MAP[run_key]
     rdir = WORK / name
@@ -115,8 +139,53 @@ def build_jobs(run_key: str) -> list[dict[str, Any]]:
     bs = 250 if arch == "XL" else 500
     n_std = 64 if TEST_MODE else 10_000
     n_50k = 64 if TEST_MODE else 50_000
+    eval_shards = max(1, int(os.environ.get("EVAL_SHARDS", "1")))
 
     jobs: list[dict[str, Any]] = []
+
+    if run_key == "O1XL":
+        ck_name = "0000020.pt" if TEST_MODE else "0100000.pt"
+        ck = rdir / "checkpoints" / ck_name
+        if not ck.is_file():
+            return jobs
+        pdir = ev_dir / "prior_100k"
+        csv_p = ev_dir / "fid_100k.csv"
+        c0_w1 = str(pdir / "c0_gen_50k_w1.pt")
+        c0_w1p5 = str(pdir / "c0_gen_50k_w1p5.pt")
+        if TEST_MODE:
+            test_bs = 16
+            test_shards = min(eval_shards, 2) if eval_shards > 1 else 2
+            jobs.append({"id": "O1XL_100k_exp50k_w1", "kind": "export_c0", "ckpt": str(ck), "out": c0_w1, "n": n_50k, "w": 1.0, "audit_real": "", "audit_out": "", "deps": []})
+            jobs.append({"id": "O1XL_100k_exp50k_w1p5", "kind": "export_c0", "ckpt": str(ck), "out": c0_w1p5, "n": n_50k, "w": 1.5, "audit_real": "", "audit_out": "", "deps": []})
+            _append_fid_job_or_sharded(
+                jobs,
+                {"id": "O1XL_100k_e2_a8_50k", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_100k", "configs": "euler:2", "n": n_50k, "alpha": 8.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": test_bs, "deps": ["O1XL_100k_exp50k_w1"]},
+                test_shards,
+            )
+            return jobs
+
+        # O1XL 100K-only: 2 prior exports + 5 sharded FID-50K cells
+        jobs.append({"id": "O1XL_100k_exp50k_w1", "kind": "export_c0", "ckpt": str(ck), "out": c0_w1, "n": n_50k, "w": 1.0, "audit_real": "", "audit_out": "", "deps": []})
+        jobs.append({"id": "O1XL_100k_exp50k_w1p5", "kind": "export_c0", "ckpt": str(ck), "out": c0_w1p5, "n": n_50k, "w": 1.5, "audit_real": "", "audit_out": "", "deps": []})
+        xl_cells = [
+            ("O1XL_100k_sde250_a1_50k", "online_w1_100k", "sde:250", 1.0, c0_w1, ["O1XL_100k_exp50k_w1"]),
+            ("O1XL_100k_sde250_a8_50k", "online_w1_100k", "sde:250", 8.0, c0_w1, ["O1XL_100k_exp50k_w1"]),
+            ("O1XL_100k_pcfg_w1p5_sde250_a8_50k", "priorcfg_w1p5_100k", "sde:250", 8.0, c0_w1p5, ["O1XL_100k_exp50k_w1p5"]),
+            ("O1XL_100k_e2_a8_50k", "online_w1_100k", "euler:2", 8.0, c0_w1, ["O1XL_100k_exp50k_w1"]),
+            ("O1XL_100k_e3_a8_50k", "online_w1_100k", "euler:3", 8.0, c0_w1, ["O1XL_100k_exp50k_w1"]),
+        ]
+        for jid, tag, cfgs, alpha, c0_p, deps in xl_cells:
+            _append_fid_job_or_sharded(
+                jobs,
+                {
+                    "id": jid, "kind": "fid", "ckpt": str(ck), "tag": tag, "configs": cfgs,
+                    "n": n_50k, "alpha": alpha, "guidance": "none", "w": 1.0,
+                    "c0": c0_p, "csv": str(csv_p), "bs": bs, "compile_eval": True, "deps": deps,
+                },
+                eval_shards,
+            )
+        return jobs
+
     ckpts = [(20, "0000020.pt", "fid_100k.csv")] if TEST_MODE else [
         (50_000, "0050000.pt", "fid_50k.csv"),
         (100_000, "0100000.pt", "fid_100k.csv"),
@@ -257,6 +326,12 @@ def _run_job(job: dict[str, Any], gpu: str) -> None:
         ]
         if job.get("clip_div"):
             cmd.append("--clip-div")
+        if job.get("compile_eval"):
+            cmd.append("--compile-eval")
+        if job.get("shard_idx") is not None:
+            cmd += ["--shard-idx", str(job["shard_idx"]), "--num-shards", str(job["num_shards"])]
+        if job.get("merge_shards"):
+            cmd += ["--merge-shards", str(job["merge_shards"])]
         if job.get("pick_best_alpha_from"):
             cmd += ["--pick-best-alpha-from", job["pick_best_alpha_from"], "--skip-if-alpha-is-one"]
         subprocess.run(cmd, check=True, env=env)

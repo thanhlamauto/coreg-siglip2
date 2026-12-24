@@ -70,8 +70,7 @@ ROOT=/path/to/data bash run.sh online_13m_xl all
 
 ## 3. Evaluation Matrix (`jobs_20261225.py`, 100% Automatic)
 
-Trimmed high-signal suite (**`26` file-locked multi-GPU jobs/run**: `6` at `50K`, `20` at `100K`; ~`35–45 min` on `4× RTX 5090`):
-
+### A. `SiT-B/2` (`O1B`, `26` jobs/run: `6` at `50K`, `20` at `100K`)
 **`50K` (`6` jobs, all `FID-10K`):**
 1. **Prep (`2`)**: `oracle_prep` (`oracle_c0_real_50k.pt`), `export_c0 w=1.0` (`c0_gen_10k_w1.pt` + `prior_dist_audit_50k.json`).
 2. **Oracle (`1`)**: `Euler-5 (α=1)`.
@@ -83,6 +82,16 @@ Trimmed high-signal suite (**`26` file-locked multi-GPU jobs/run**: `6` at `50K`
 3. **Online Prior `w=1.0` (`5`)**: `Euler-5 (α=1, 8)`, `SDE-250 (α=1, 4)` (`FID-10K`), plus **`SDE-250 (α=1)` (`FID-50K`)**.
 4. **`Prior-CFG` (`+0 SiT NFEs`, `5`, `FID-10K`)**: `Euler-5 (α=1)` × `w ∈ {1.5, 2.0, 3.0}`, **`SDE-250 (α=1)` × `w ∈ {1.5, 2.0}`**.
 5. **`CFG_c` (`1`, `FID-10K` + `--clip-div`)**: `Euler-5 (α=8)` at `w=2.0` on `Online Prior w=1.0`.
+
+### B. `SiT-XL/2` (`O1XL`, `100K`-only, exact `5` `FID-50K` cells, sharded multi-GPU)
+Automatically shards every `FID-50K` cell across all visible GPUs (`EVAL_SHARDS=$NG` exported by `run.sh`; bit-exact per-index noise & SDE seeds, `--compile-eval` enabled, race-free `fcntl`-locked `adm_cached.py`, automatic GPU→CPU ADM fallback on CUDA/CUDNN launch errors):
+1. **Prep (`2` jobs)**: `export_c0 50K w=1.0` (`c0_gen_50k_w1.pt`), `export_c0 50K w=1.5` (`c0_gen_50k_w1p5.pt`).
+2. **`5` `FID-50K` cells (`7` jobs @ `EVAL_SHARDS=1`, `27` @ `4`, `47` @ `8`):**
+   - `SDE-250, α=1` (`Online Prior w=1.0`, unguided)
+   - `SDE-250, α=8` (`Online Prior w=1.0`, unguided)
+   - `SDE-250, α=8` (**`Prior-CFG w=1.5`**, `+0 SiT NFEs`)
+   - `Euler-2, α=8` (`Online Prior w=1.0`, unguided)
+   - `Euler-3, α=8` (`Online Prior w=1.0`, unguided)
 
 ---
 

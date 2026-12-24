@@ -89,6 +89,7 @@ run_train() {
 }
 
 run_eval_workers() {
+  export EVAL_SHARDS="${EVAL_SHARDS:-$NG}"
   local pids=()
   for g in "${GPUS[@]}"; do
     "$PYBIN" jobs_20261225.py worker --gpu "$g" --run "$KEY" > "$LOG.eval_g${g}.log" 2>&1 &
