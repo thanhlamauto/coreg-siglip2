@@ -70,12 +70,19 @@ ROOT=/path/to/data bash run.sh online_13m_xl all
 
 ## 3. Evaluation Matrix (`jobs_20261225.py`, 100% Automatic)
 
-Evaluates **BOTH `50K` and `100K`** directly from the 1-stage checkpoints (`62` file-locked multi-GPU jobs/run):
-1. **Oracle (`c0_real_10k.pt`)**: `Euler-5 (α=1, 8)`, `SDE-250 (α=1)` (`FID-10K`).
-2. **Online Prior (`w=1.0`, unguided)**: `Euler 2/3/4/5 (α=1, 8)`, `Euler-5 (α=2, 4)`, `UniPC-5 (α=1, 8)`, `SDE-250 (α=1, 2, 4, 8)` (`FID-10K`), plus **`SDE-250 FID-50K`** at `α=1` and dynamic `best α` (`100K`).
-3. **`Prior-CFG` (`+0 SiT NFEs`!)**: `Euler-5 (α=1, 8)` × `w ∈ {1.5, 2.0, 3.0}` (`w ∈ {2, 3}` at `50K`) + **`SDE-250 (α=1)` × `w ∈ {1.25, 1.5, 2.0}`** (`100K`).
-4. **`CFG_c` vs `class-CFG` (`100K`)**: `Euler-5 (α=1, 8)` × `w ∈ {1.5, 2.0}` on `Online Prior w=1.0` with CLIP Vendi diversity.
-5. **`Anatomy` & `Prior Dist Audit`**: `RMS`, `mEf`, `eRank_PR`, `eRank_ent`, `WC%`, `val_loss_prior` at `50K` & `100K`.
+Trimmed high-signal suite (**`26` file-locked multi-GPU jobs/run**: `6` at `50K`, `20` at `100K`; ~`35–45 min` on `4× RTX 5090`):
+
+**`50K` (`6` jobs, all `FID-10K`):**
+1. **Prep (`2`)**: `oracle_prep` (`oracle_c0_real_50k.pt`), `export_c0 w=1.0` (`c0_gen_10k_w1.pt` + `prior_dist_audit_50k.json`).
+2. **Oracle (`1`)**: `Euler-5 (α=1)`.
+3. **Online Prior `w=1.0` (`3`)**: `Euler-5 (α=1, 8)`, `SDE-250 (α=1)`.
+
+**`100K` (`20` jobs):**
+1. **Prep (`7`)**: `anatomy_100k`, `oracle_prep`, `export_c0 10K` for `w ∈ {1.0, 1.5, 2.0, 3.0}` (+ `prior_dist_audit_100k.json` on `w=1.0`), and `export_c0 50K` for `w=1.0`.
+2. **Oracle (`2`, `FID-10K`)**: `Euler-5 (α=1)`, `SDE-250 (α=1)`.
+3. **Online Prior `w=1.0` (`5`)**: `Euler-5 (α=1, 8)`, `SDE-250 (α=1, 4)` (`FID-10K`), plus **`SDE-250 (α=1)` (`FID-50K`)**.
+4. **`Prior-CFG` (`+0 SiT NFEs`, `5`, `FID-10K`)**: `Euler-5 (α=1)` × `w ∈ {1.5, 2.0, 3.0}`, **`SDE-250 (α=1)` × `w ∈ {1.5, 2.0}`**.
+5. **`CFG_c` (`1`, `FID-10K` + `--clip-div`)**: `Euler-5 (α=8)` at `w=2.0` on `Online Prior w=1.0`.
 
 ---
 
@@ -91,8 +98,8 @@ Evaluates **BOTH `50K` and `100K`** directly from the 1-stage checkpoints (`62` 
 
 **Deliverables to send back (`$OUT/` & `$WORK/`):**
 - `$OUT/REPORT.md`
-- `$OUT/online_13m_b/fid_50k.csv`, `fid_100k.csv`, `prior_dist_audit_50k.json`, `prior_dist_audit_100k.json`, `anatomy_50k.json`, `anatomy_100k.json`
+- `$OUT/online_13m_b/fid_50k.csv`, `fid_100k.csv`, `prior_dist_audit_50k.json`, `prior_dist_audit_100k.json`, `anatomy_100k.json`
 - `$WORK/online_13m_b/diag.jsonl`, `train_log.csv`, `config.json`
 - (Same for `online_13m_xl` if run.)
 
-**Expected Wall-Clock (`SiT-B/2`, `0 → 100K`):** ~`6.5–7.5 h` on `2× RTX 5090` (`~3.8–4.0 it/s`), faster on `2× H100/H200`; `eval` ~`2–3 h` on 2 GPUs.
+**Expected Wall-Clock (`SiT-B/2`, `0 → 100K`):** ~`6.5–7.5 h` on `2× RTX 5090` (~`3.5–4.5 h` on `4× RTX 5090`); `eval` (`26` jobs) ~`35–45 min` on `4× RTX 5090`.

@@ -5,14 +5,19 @@ Supports runs:
   O1B  -> online_13m_b  (SiT-B/2, 13.53M Online Detached Prior, Option 1)
   O1XL -> online_13m_xl (SiT-XL/2, 13.53M Online Detached Prior, Option 1)
 
-Evaluates BOTH 50K and 100K checkpoints directly from the single-stage checkpoints:
-  - Exports c0_gen_10k_w{1,1p25,1p5,2,3}.pt & c0_gen_50k_w1.pt (via online_prior.py export-c0)
-  - Oracle (c0_real_10k.pt): Euler-5 (a=1,8), SDE-250 (a=1) FID-10K
-  - Online Prior w=1.0 (unguided): Euler 2/3/4/5 (a=1,8), Euler-5 (a=2,4), UniPC-5 (a=1,8),
-      SDE-250 (a=1,2,4,8) FID-10K, plus FID-50K SDE-250 at a=1 & dynamic best alpha (100K)
-  - Prior-CFG (+0 SiT NFEs!): Euler-5 (a=1,8) x w in {1.5, 2.0, 3.0} + SDE-250 (a=1) x w in {1.25, 1.5, 2.0}
-  - CFG_c vs class-CFG (100K): Euler-5 (a=1,8) x w in {1.5, 2.0} on Online Prior w=1.0
-  - Anatomy at 50K & 100K
+Evaluates BOTH 50K and 100K checkpoints directly (26 high-signal jobs/run):
+  - 50K (6 jobs, all FID-10K):
+      oracle_prep, export_c0 w=1.0 (+ prior_dist_audit_50k.json),
+      Oracle (Euler-5 a=1), Online Prior w=1.0 (Euler-5 a=1,8; SDE-250 a=1)
+  - 100K (20 jobs):
+      Prep (7): anatomy_100k, oracle_prep, export_c0 10K w in {1, 1.5, 2, 3}
+        (+ prior_dist_audit_100k.json on w=1.0), export_c0 50K w=1.0
+      Oracle (2, FID-10K): Euler-5 a=1, SDE-250 a=1
+      Online Prior w=1.0 (5): Euler-5 a=1,8; SDE-250 a=1,4 (FID-10K);
+        SDE-250 a=1 (FID-50K)
+      Prior-CFG (+0 SiT NFEs, 5, FID-10K): Euler-5 a=1 x w in {1.5, 2, 3};
+        SDE-250 a=1 x w in {1.5, 2}
+      CFG_c (1, FID-10K + --clip-div): Euler-5 a=8 w=2.0 on Online Prior w=1.0
 """
 from __future__ import annotations
 
@@ -126,84 +131,102 @@ def build_jobs(run_key: str) -> list[dict[str, Any]]:
         orc_pt = ev_dir / f"oracle_c0_real_{ktag}.pt"
         csv_p = ev_dir / csv_name
 
-        # 0. Anatomy
-        jobs.append({"id": f"{run_key}_{ktag}_anatomy", "kind": "anatomy", "ckpt": str(ck), "label": f"{name}_{ktag}", "out": str(ev_dir / f"anatomy_{ktag}.json")})
-        # 1. Prep oracle & prior exports (run once with file lock)
-        jobs.append({"id": f"{run_key}_{ktag}_oracle_prep", "kind": "oracle_prep", "ckpt": str(ck), "out": str(orc_pt)})
-        ws_export = [1.0, 2.0] if TEST_MODE else ([1.0, 1.25, 1.5, 2.0, 3.0] if ktag == "100k" else [1.0, 2.0, 3.0])
-        for w in ws_export:
+        if TEST_MODE:
+            jobs.append({"id": f"{run_key}_{ktag}_anatomy", "kind": "anatomy", "ckpt": str(ck), "label": f"{name}_{ktag}", "out": str(ev_dir / f"anatomy_{ktag}.json")})
+            jobs.append({"id": f"{run_key}_{ktag}_oracle_prep", "kind": "oracle_prep", "ckpt": str(ck), "out": str(orc_pt)})
+            for w in (1.0, 2.0):
+                wt = str(int(w))
+                jobs.append({
+                    "id": f"{run_key}_{ktag}_exp_w{wt}",
+                    "kind": "export_c0",
+                    "ckpt": str(ck),
+                    "out": str(pdir / f"c0_gen_10k_w{wt}.pt"),
+                    "n": n_std,
+                    "w": w,
+                    "audit_real": str(orc_pt) if w == 1.0 else "",
+                    "audit_out": str(ev_dir / f"prior_dist_audit_{ktag}.json") if w == 1.0 else "",
+                    "deps": [f"{run_key}_{ktag}_oracle_prep"] if w == 1.0 else [],
+                })
+            orc_dep = [f"{run_key}_{ktag}_oracle_prep"]
+            jobs.append({"id": f"{run_key}_{ktag}_orc_e5_a1", "kind": "fid", "ckpt": str(ck), "tag": f"oracle_{ktag}", "configs": "euler:5", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(orc_pt), "csv": str(csv_p), "bs": bs, "deps": orc_dep})
+            jobs.append({"id": f"{run_key}_{ktag}_p1_e5_a1", "kind": "fid", "ckpt": str(ck), "tag": f"online_w1_{ktag}", "configs": "euler:5", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(pdir / "c0_gen_10k_w1.pt"), "csv": str(csv_p), "bs": bs, "deps": [f"{run_key}_{ktag}_exp_w1"]})
+            jobs.append({"id": f"{run_key}_{ktag}_p2_e5_a1", "kind": "fid", "ckpt": str(ck), "tag": f"priorcfg_w2_{ktag}", "configs": "euler:5", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(pdir / "c0_gen_10k_w2.pt"), "csv": str(csv_p), "bs": bs, "deps": [f"{run_key}_{ktag}_exp_w2"]})
+            continue
+
+        orc_dep = [f"{run_key}_{ktag}_oracle_prep"]
+        c0_w1 = str(pdir / "c0_gen_10k_w1.pt")
+        d_w1 = [f"{run_key}_{ktag}_exp_w1"]
+
+        if ktag == "50k":
+            # 50K: 6 essential jobs (all FID-10K)
+            jobs.append({"id": f"{run_key}_50k_oracle_prep", "kind": "oracle_prep", "ckpt": str(ck), "out": str(orc_pt)})
+            jobs.append({
+                "id": f"{run_key}_50k_exp_w1",
+                "kind": "export_c0",
+                "ckpt": str(ck),
+                "out": c0_w1,
+                "n": n_std,
+                "w": 1.0,
+                "audit_real": str(orc_pt),
+                "audit_out": str(ev_dir / "prior_dist_audit_50k.json"),
+                "deps": orc_dep,
+            })
+            jobs.append({"id": f"{run_key}_50k_orc_e5_a1", "kind": "fid", "ckpt": str(ck), "tag": "oracle_50k", "configs": "euler:5", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(orc_pt), "csv": str(csv_p), "bs": bs, "deps": orc_dep})
+            jobs.append({"id": f"{run_key}_50k_p1_e5_a1", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_50k", "configs": "euler:5", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
+            jobs.append({"id": f"{run_key}_50k_p1_e5_a8", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_50k", "configs": "euler:5", "n": n_std, "alpha": 8.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
+            jobs.append({"id": f"{run_key}_50k_p1_sde250_a1", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_50k", "configs": "sde:250", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
+            continue
+
+        # 100K: 20 essential jobs
+        # 1. Prep (7 jobs)
+        jobs.append({"id": f"{run_key}_100k_anatomy", "kind": "anatomy", "ckpt": str(ck), "label": f"{name}_100k", "out": str(ev_dir / "anatomy_100k.json")})
+        jobs.append({"id": f"{run_key}_100k_oracle_prep", "kind": "oracle_prep", "ckpt": str(ck), "out": str(orc_pt)})
+        for w in (1.0, 1.5, 2.0, 3.0):
             wt = str(w).replace(".", "p").rstrip("0").rstrip("p") if w != int(w) else str(int(w))
             jobs.append({
-                "id": f"{run_key}_{ktag}_exp_w{wt}",
+                "id": f"{run_key}_100k_exp_w{wt}",
                 "kind": "export_c0",
                 "ckpt": str(ck),
                 "out": str(pdir / f"c0_gen_10k_w{wt}.pt"),
                 "n": n_std,
                 "w": w,
                 "audit_real": str(orc_pt) if w == 1.0 else "",
-                "audit_out": str(ev_dir / f"prior_dist_audit_{ktag}.json") if w == 1.0 else "",
-                "deps": [f"{run_key}_{ktag}_oracle_prep"] if w == 1.0 else [],
+                "audit_out": str(ev_dir / "prior_dist_audit_100k.json") if w == 1.0 else "",
+                "deps": orc_dep if w == 1.0 else [],
             })
-        if ktag == "100k" and not TEST_MODE:
-            jobs.append({
-                "id": f"{run_key}_{ktag}_exp50k_w1",
-                "kind": "export_c0",
-                "ckpt": str(ck),
-                "out": str(pdir / "c0_gen_50k_w1.pt"),
-                "n": n_50k,
-                "w": 1.0,
-                "audit_real": "",
-                "audit_out": "",
-                "deps": [],
-            })
+        jobs.append({
+            "id": f"{run_key}_100k_exp50k_w1",
+            "kind": "export_c0",
+            "ckpt": str(ck),
+            "out": str(pdir / "c0_gen_50k_w1.pt"),
+            "n": n_50k,
+            "w": 1.0,
+            "audit_real": "",
+            "audit_out": "",
+            "deps": [],
+        })
 
-        # 2. Oracle cells
-        orc_dep = [f"{run_key}_{ktag}_oracle_prep"]
-        for alpha in ([1.0] if TEST_MODE else [1.0, 8.0]):
-            jobs.append({"id": f"{run_key}_{ktag}_orc_e5_a{int(alpha)}", "kind": "fid", "ckpt": str(ck), "tag": f"oracle_{ktag}", "configs": "euler:5", "n": n_std, "alpha": alpha, "guidance": "none", "w": 1.0, "c0": str(orc_pt), "csv": str(csv_p), "bs": bs, "deps": orc_dep})
-        if not TEST_MODE:
-            jobs.append({"id": f"{run_key}_{ktag}_orc_sde250_a1", "kind": "fid", "ckpt": str(ck), "tag": f"oracle_{ktag}", "configs": "sde:250", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(orc_pt), "csv": str(csv_p), "bs": bs, "deps": orc_dep})
+        # 2. Oracle (2 jobs, FID-10K)
+        jobs.append({"id": f"{run_key}_100k_orc_e5_a1", "kind": "fid", "ckpt": str(ck), "tag": "oracle_100k", "configs": "euler:5", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(orc_pt), "csv": str(csv_p), "bs": bs, "deps": orc_dep})
+        jobs.append({"id": f"{run_key}_100k_orc_sde250_a1", "kind": "fid", "ckpt": str(ck), "tag": "oracle_100k", "configs": "sde:250", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(orc_pt), "csv": str(csv_p), "bs": bs, "deps": orc_dep})
 
-        # 3. Online Prior w=1.0 (unguided)
-        c0_w1 = str(pdir / "c0_gen_10k_w1.pt")
-        d_w1 = [f"{run_key}_{ktag}_exp_w1"]
-        if TEST_MODE:
-            jobs.append({"id": f"{run_key}_{ktag}_p1_e5_a1", "kind": "fid", "ckpt": str(ck), "tag": f"online_w1_{ktag}", "configs": "euler:5", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
-            jobs.append({"id": f"{run_key}_{ktag}_p2_e5_a1", "kind": "fid", "ckpt": str(ck), "tag": f"priorcfg_w2_{ktag}", "configs": "euler:5", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(pdir / "c0_gen_10k_w2.pt"), "csv": str(csv_p), "bs": bs, "deps": [f"{run_key}_{ktag}_exp_w2"]})
-            continue
+        # 3. Online Prior w=1.0 (5 jobs: 4 FID-10K + 1 FID-50K)
+        jobs.append({"id": f"{run_key}_100k_p1_e5_a1", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_100k", "configs": "euler:5", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
+        jobs.append({"id": f"{run_key}_100k_p1_e5_a8", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_100k", "configs": "euler:5", "n": n_std, "alpha": 8.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
+        jobs.append({"id": f"{run_key}_100k_p1_sde250_a1", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_100k", "configs": "sde:250", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
+        jobs.append({"id": f"{run_key}_100k_p1_sde250_a4", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_100k", "configs": "sde:250", "n": n_std, "alpha": 4.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
+        jobs.append({"id": f"{run_key}_100k_sde250_a1_50k", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_100k", "configs": "sde:250", "n": n_50k, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(pdir / "c0_gen_50k_w1.pt"), "csv": str(csv_p), "bs": bs, "deps": [f"{run_key}_100k_exp50k_w1"]})
 
-        # 50K / 100K unguided sweep
-        jobs.append({"id": f"{run_key}_{ktag}_p1_e2345_a1", "kind": "fid", "ckpt": str(ck), "tag": f"online_w1_{ktag}", "configs": "euler:2,euler:3,euler:4,euler:5", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
-        jobs.append({"id": f"{run_key}_{ktag}_p1_e2345_a8", "kind": "fid", "ckpt": str(ck), "tag": f"online_w1_{ktag}", "configs": "euler:2,euler:3,euler:4,euler:5", "n": n_std, "alpha": 8.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
-        for alpha in (2.0, 4.0):
-            jobs.append({"id": f"{run_key}_{ktag}_p1_e5_a{int(alpha)}", "kind": "fid", "ckpt": str(ck), "tag": f"online_w1_{ktag}", "configs": "euler:5", "n": n_std, "alpha": alpha, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
-        for alpha in (1.0, 8.0):
-            jobs.append({"id": f"{run_key}_{ktag}_p1_u5_a{int(alpha)}", "kind": "fid", "ckpt": str(ck), "tag": f"online_w1_{ktag}", "configs": "unipc:5", "n": n_std, "alpha": alpha, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
-        for alpha in (1.0, 2.0, 4.0, 8.0):
-            jobs.append({"id": f"{run_key}_{ktag}_p1_sde250_a{int(alpha)}", "kind": "fid", "ckpt": str(ck), "tag": f"online_w1_{ktag}", "configs": "sde:250", "n": n_std, "alpha": alpha, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "deps": d_w1})
+        # 4. Prior-CFG (+0 SiT NFEs, 5 jobs, FID-10K)
+        for w in (1.5, 2.0, 3.0):
+            wt = str(w).replace(".", "p").rstrip("0").rstrip("p") if w != int(w) else str(int(w))
+            jobs.append({"id": f"{run_key}_100k_pcfg_w{wt}_e5_a1", "kind": "fid", "ckpt": str(ck), "tag": f"priorcfg_w{wt}_100k", "configs": "euler:5", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(pdir / f"c0_gen_10k_w{wt}.pt"), "csv": str(csv_p), "bs": bs, "deps": [f"{run_key}_100k_exp_w{wt}"]})
+        for w in (1.5, 2.0):
+            wt = str(w).replace(".", "p").rstrip("0").rstrip("p") if w != int(w) else str(int(w))
+            jobs.append({"id": f"{run_key}_100k_pcfg_w{wt}_sde250_a1", "kind": "fid", "ckpt": str(ck), "tag": f"priorcfg_w{wt}_100k", "configs": "sde:250", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(pdir / f"c0_gen_10k_w{wt}.pt"), "csv": str(csv_p), "bs": bs, "deps": [f"{run_key}_100k_exp_w{wt}"]})
 
-        # 4. Prior-CFG (+0 SiT NFEs!)
-        if ktag == "50k":
-            for w in (2.0, 3.0):
-                wt = str(int(w))
-                for alpha in (1.0, 8.0):
-                    jobs.append({"id": f"{run_key}_50k_pcfg_w{wt}_e5_a{int(alpha)}", "kind": "fid", "ckpt": str(ck), "tag": f"priorcfg_w{wt}_50k", "configs": "euler:5", "n": n_std, "alpha": alpha, "guidance": "none", "w": 1.0, "c0": str(pdir / f"c0_gen_10k_w{wt}.pt"), "csv": str(csv_p), "bs": bs, "deps": [f"{run_key}_50k_exp_w{wt}"]})
-        else:
-            for w in (1.5, 2.0, 3.0):
-                wt = str(w).replace(".", "p").rstrip("0").rstrip("p") if w != int(w) else str(int(w))
-                for alpha in (1.0, 8.0):
-                    jobs.append({"id": f"{run_key}_100k_pcfg_w{wt}_e5_a{int(alpha)}", "kind": "fid", "ckpt": str(ck), "tag": f"priorcfg_w{wt}_100k", "configs": "euler:5", "n": n_std, "alpha": alpha, "guidance": "none", "w": 1.0, "c0": str(pdir / f"c0_gen_10k_w{wt}.pt"), "csv": str(csv_p), "bs": bs, "deps": [f"{run_key}_100k_exp_w{wt}"]})
-            for w in (1.25, 1.5, 2.0):
-                wt = str(w).replace(".", "p").rstrip("0").rstrip("p") if w != int(w) else str(int(w))
-                jobs.append({"id": f"{run_key}_100k_pcfg_w{wt}_sde250_a1", "kind": "fid", "ckpt": str(ck), "tag": f"priorcfg_w{wt}_100k", "configs": "sde:250", "n": n_std, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(pdir / f"c0_gen_10k_w{wt}.pt"), "csv": str(csv_p), "bs": bs, "deps": [f"{run_key}_100k_exp_w{wt}"]})
-            # 5. CFG_c vs class-CFG (100K, Euler-5)
-            for gd in ("cfg_c", "cfg_y"):
-                for w in (1.5, 2.0):
-                    for alpha in (1.0, 8.0):
-                        jobs.append({"id": f"{run_key}_100k_{gd}_w{str(w).replace('.','p')}_e5_a{int(alpha)}", "kind": "fid", "ckpt": str(ck), "tag": f"online_w1_100k", "configs": "euler:5", "n": n_std, "alpha": alpha, "guidance": gd, "w": w, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "clip_div": True, "deps": d_w1})
-            # 6. FID-50K SDE-250 at alpha=1 and dynamic best alpha
-            jobs.append({"id": f"{run_key}_100k_sde250_a1_50k", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_100k", "configs": "sde:250", "n": n_50k, "alpha": 1.0, "guidance": "none", "w": 1.0, "c0": str(pdir / "c0_gen_50k_w1.pt"), "csv": str(csv_p), "bs": bs, "deps": [f"{run_key}_100k_exp50k_w1"]})
-            jobs.append({"id": f"{run_key}_100k_sde250_besta_50k", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_100k", "configs": "sde:250", "n": n_50k, "alpha": 1.0, "pick_best_alpha_from": str(csv_p), "guidance": "none", "w": 1.0, "c0": str(pdir / "c0_gen_50k_w1.pt"), "csv": str(csv_p), "bs": bs, "deps": [f"{run_key}_100k_exp50k_w1", f"{run_key}_100k_p1_sde250_a1", f"{run_key}_100k_p1_sde250_a2", f"{run_key}_100k_p1_sde250_a4", f"{run_key}_100k_p1_sde250_a8"]})
+        # 5. CFG_c (1 job, FID-10K + CLIP Vendi diversity)
+        jobs.append({"id": f"{run_key}_100k_cfg_c_w2p0_e5_a8", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_100k", "configs": "euler:5", "n": n_std, "alpha": 8.0, "guidance": "cfg_c", "w": 2.0, "c0": c0_w1, "csv": str(csv_p), "bs": bs, "clip_div": True, "deps": d_w1})
     return jobs
 
 
