@@ -123,11 +123,13 @@ def _append_fid_job_or_sharded(jobs: list[dict[str, Any]], spec: dict[str, Any],
         sj["deps"] = base_deps
         sj["shard_idx"] = k
         sj["num_shards"] = num_shards
+        sj["work_id"] = base_id  # shards and merge must share one directory
         jobs.append(sj)
     mj = dict(spec)
     mj["id"] = f"{base_id}_merge"
     mj["deps"] = shard_ids
     mj["merge_shards"] = num_shards
+    mj["work_id"] = base_id
     jobs.append(mj)
 
 
@@ -159,7 +161,7 @@ def build_jobs(run_key: str) -> list[dict[str, Any]]:
             jobs.append({"id": "O1XL_100k_exp50k_w1p5", "kind": "export_c0", "ckpt": str(ck), "out": c0_w1p5, "n": n_50k, "w": 1.5, "audit_real": "", "audit_out": "", "deps": []})
             _append_fid_job_or_sharded(
                 jobs,
-                {"id": "O1XL_100k_e2_a8_50k", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_100k", "configs": "euler:2", "n": n_50k, "alpha": 8.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": test_bs, "deps": ["O1XL_100k_exp50k_w1"]},
+                {"id": "O1XL_100k_e2_a8_50k", "kind": "fid", "ckpt": str(ck), "tag": "online_w1_100k", "configs": "euler:2", "n": n_50k, "alpha": 8.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": test_bs, "compile_eval": True, "deps": ["O1XL_100k_exp50k_w1"]},
                 test_shards,
             )
             return jobs
@@ -318,7 +320,7 @@ def _run_job(job: dict[str, Any], gpu: str) -> None:
     elif kind == "fid":
         tmp_csv = OUT / "jobs" / f"{job['id']}.csv"
         tmp_csv.unlink(missing_ok=True)
-        cmd = _eval_cmd_base(tmp_csv, OUT / "jobs" / f"work_{job['id']}") + [
+        cmd = _eval_cmd_base(tmp_csv, OUT / "jobs" / f"work_{job.get('work_id', job['id'])}") + [
             "--checkpoint", job["ckpt"], "--tag", job["tag"], "--configs", job["configs"],
             "--n", str(job["n"]), "--alpha", str(job["alpha"]),
             "--guidance", job["guidance"], "--cfg-scale", str(job["w"]),
@@ -345,6 +347,7 @@ def cmd_worker(a: argparse.Namespace) -> None:
     jobs = build_jobs(a.run)
     jdir = OUT / "jobs"
     jdir.mkdir(parents=True, exist_ok=True)
+    n_failed = 0
     while True:
         did_work = False
         pending = 0
@@ -357,6 +360,12 @@ def cmd_worker(a: argparse.Namespace) -> None:
                 continue
             pending += 1
             deps = job.get("deps", [])
+            bad = [d for d in deps if (jdir / f"{d}.fail").is_file()]
+            if bad:  # otherwise every worker would wait forever for a dependency that never finishes
+                fail_p.write_text(f"dependency failed: {bad}\n")
+                log(f"[gpu {a.gpu}] FAIL  {jid}: dependency failed: {bad}")
+                n_failed += 1
+                continue
             if any(not (jdir / f"{d}.done").is_file() for d in deps):
                 continue
             try:
@@ -364,6 +373,9 @@ def cmd_worker(a: argparse.Namespace) -> None:
                 os.write(fd, str(os.getpid()).encode())
                 os.close(fd)
             except FileExistsError:
+                continue
+            if done_p.is_file() or fail_p.is_file():  # finished by another worker between the check and the lock
+                lock_p.unlink(missing_ok=True)
                 continue
             did_work = True
             t0 = time.time()
@@ -375,13 +387,15 @@ def cmd_worker(a: argparse.Namespace) -> None:
             except Exception as e:
                 fail_p.write_text(f"{type(e).__name__}: {e}\n")
                 log(f"[gpu {a.gpu}] FAIL  {jid}: {e}")
-                raise
+                n_failed += 1  # keep this GPU working on the remaining jobs
             finally:
                 lock_p.unlink(missing_ok=True)
         if pending == 0:
             break
         if not did_work:
             time.sleep(5)
+    if n_failed:
+        raise SystemExit(f"{n_failed} job(s) failed; see {jdir}/*.fail")
 
 
 def cmd_status(a: argparse.Namespace) -> None:

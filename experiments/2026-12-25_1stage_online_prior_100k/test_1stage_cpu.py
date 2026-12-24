@@ -261,6 +261,13 @@ def test_sharding_bounds_and_xl_dag() -> None:
             os.environ.pop("EVAL_SHARDS", None)
         else:
             os.environ["EVAL_SHARDS"] = old_es
+    # Shards and their merge must resolve to one work directory, or the merge cannot find the shards.
+    by_cell: dict[str, set[str]] = {}
+    for j in jxl8:
+        if j["kind"] == "fid":
+            cell = j["id"].rsplit("_", 1)[0]
+            by_cell.setdefault(cell, set()).add(j.get("work_id", j["id"]))
+    assert len(by_cell) == 5 and all(len(v) == 1 for v in by_cell.values()), f"Shard/merge work dirs differ: {by_cell}"
     print("[PASS] sharding bounds & O1B (26) / O1XL (7@1, 47@8) DAG validated")
 
 

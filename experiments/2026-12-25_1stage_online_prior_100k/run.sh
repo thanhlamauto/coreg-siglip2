@@ -57,11 +57,16 @@ IFS=, read -ra GPUS <<< "$GPU_LIST"; NG=${#GPUS[@]}
 (( NG > 0 )) || die "No GPU visible"
 NT=1; while (( NT * 2 <= NG && NT * 2 <= ${MAX_TRAIN_GPUS:-8} )); do NT=$((NT * 2)); done
 TRAIN_GPUS=$(IFS=,; echo "${GPUS[*]:0:NT}")
+if [[ "$WHAT" == test ]]; then  # never share .done files, 64-sample priors or CSV rows with the real run
+  export WORK="$WORK/_test" OUT="$OUT/_test"
+  rm -rf "$WORK/$NAME" "$OUT"
+  mkdir -p "$OUT/logs" "$OUT/train_state" "$OUT/jobs" "$WORK"
+fi
 LOG="$OUT/logs/${EXP}"
 
 if [[ "$WHAT" == test ]]; then
   export COREG_TEST=1
-  STOP_S1=20; SAVE_STEPS="20"; EXTRA_FLAG="--smoke --no-compile"
+  STOP_S1=20; SAVE_STEPS="20"; EXTRA_FLAG="--smoke --warmup-steps 10"  # compiled, and crosses the end of warmup
 else
   STOP_S1=100000; SAVE_STEPS="25000,50000,75000,100000"; EXTRA_FLAG=""
 fi
@@ -90,6 +95,8 @@ run_train() {
 
 run_eval_workers() {
   export EVAL_SHARDS="${EVAL_SHARDS:-$NG}"
+  # A killed or failed eval leaves these behind; clear them so a rerun retries instead of hanging or skipping.
+  rm -f "$OUT"/jobs/*.lock "$OUT"/jobs/*.fail
   local pids=()
   for g in "${GPUS[@]}"; do
     "$PYBIN" jobs_20261225.py worker --gpu "$g" --run "$KEY" > "$LOG.eval_g${g}.log" 2>&1 &
