@@ -19,6 +19,7 @@ sys.path.insert(0, str(HERE))
 
 from models_fast import (  # noqa: E402
     NULL_LABEL,
+    SD_VAE_SCALE,
     ClsTrunkWrapper,
     FastAdaptiveDINOTail,
     FastREGSiT,
@@ -36,8 +37,9 @@ from p211_samplers import (  # noqa: E402
     sde250_guided_async,
     unipc2_guided_sample,
 )
+import jobs_20261223  # noqa: E402
 from stage2c_prior import AdaLNResMLPPrior, sample_prior_euler  # noqa: E402
-from train_fast_sc import transfer_sit_adam_state  # noqa: E402
+from train_fast_sc import _decode_moments_to_z0, transfer_sit_adam_state  # noqa: E402
 
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -514,6 +516,26 @@ def test_11_ddp_overlap_gloo_2ranks() -> None:
     print(f"[PASS 11] 2-rank gloo DDP overlap (ga=2 no_sync): Run 1/2/3 rank diff=0.0, Run 3 leak={max(res[0]['leak'], res[1]['leak']):.2e}")
 
 
+def test_12_moments_std_not_logvar_and_s2b_head_ema() -> None:
+    torch.manual_seed(0)
+    m_zero = torch.cat([torch.full((4, 4, 32, 32), 1.5), torch.zeros((4, 4, 32, 32))], dim=1)
+    z_zero = _decode_moments_to_z0(m_zero)
+    expected = torch.full((4, 4, 32, 32), 1.5 * SD_VAE_SCALE)
+    assert torch.allclose(z_zero, expected, atol=1e-6), "Moments decoder treated std=0 as logvar!"
+
+    m_std = torch.cat([torch.zeros((64, 4, 32, 32)), torch.full((64, 4, 32, 32), 0.25)], dim=1)
+    emp_std = float(_decode_moments_to_z0(m_std).std().item())
+    assert 0.22 * SD_VAE_SCALE <= emp_std <= 0.28 * SD_VAE_SCALE, (
+        f"Expected empirical std ~{0.25 * SD_VAE_SCALE:.5f}, got {emp_std:.5f}"
+    )
+
+    s2b_specs = [sp for sp in jobs_20261223._variant_specs("R1B") if sp["v"].startswith("s2b")]
+    assert s2b_specs, "No s2b specs found!"
+    for sp in s2b_specs:
+        assert sp["head_ema"] == "ema_0999", f"{sp['v']} has head_ema={sp['head_ema']!r}, expected 'ema_0999'"
+    print(f"[PASS 12] [mean, std] latent decode (emp_std={emp_std:.5f}) & Stage 2B ema_0999 OK")
+
+
 def main() -> None:
     for fn in (
         test_1_stage1_skips_head_c,
@@ -527,9 +549,10 @@ def main() -> None:
         test_9_stage2c_prior_and_c0_override,
         test_10_cfg_c_and_sde250_async,
         test_11_ddp_overlap_gloo_2ranks,
+        test_12_moments_std_not_logvar_and_s2b_head_ema,
     ):
         fn()
-    print("\nALL 11 FAST-PATH TESTS PASSED")
+    print("\nALL 12 FAST-PATH TESTS PASSED")
 
 
 if __name__ == "__main__":

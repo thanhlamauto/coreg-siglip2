@@ -122,7 +122,7 @@ def build_wds_balanced_caches(eval_dir: Path, data_dir: Path, seed: int = 202612
             im224 = np.asarray(rgb.resize((224, 224), PIL.Image.BICUBIC) if rgb.size != (224, 224) else rgb, dtype=np.uint8)
         v4 = None
         if need_lat:
-            # lat.npy holds SD-VAE moments (8, 32, 32) fp16 (mean=[:4], logvar=[4:]) or (4, 32, 32)
+            # lat.npy holds SD-VAE moments (8, 32, 32) fp16 (mean=[:4], std=[4:]) or (4, 32, 32)
             lat_raw = np.array(sh["lat"][pos], dtype=np.float32)
             z_mean = lat_raw[:4] if lat_raw.shape[0] == 8 else lat_raw
             zt = torch.from_numpy(z_mean * SD_VAE_SCALE).unsqueeze(0)

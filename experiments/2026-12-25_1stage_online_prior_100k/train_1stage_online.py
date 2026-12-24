@@ -72,10 +72,10 @@ def log(msg: str, is_main: bool = True) -> None:
 
 
 def _decode_moments_to_z0(lat_raw: torch.Tensor, scale: float = SD_VAE_SCALE) -> torch.Tensor:
+    """Sample SD-VAE latent z_0 from cached fp16 [mean, std] (B, 8, 32, 32) or (B, 4, 32, 32) directly."""
     lf = lat_raw.float()
     if lf.shape[1] == 8:
-        mean, logvar = lf.chunk(2, dim=1)
-        std = torch.exp(0.5 * logvar.clamp(-30.0, 20.0))
+        mean, std = lf.chunk(2, dim=1)
         return (mean + std * torch.randn_like(mean)) * scale
     return lf * scale
 

@@ -53,15 +53,15 @@ def _variant_specs(run: str) -> list[dict]:
     if TEST:
         return [
             dict(v="s2a", ckpt=rdir / "stage2a" / "checkpoints" / "0000040.pt", head_ema="ema_0999", c0="", p50=True),
-            dict(v="s2b_105k", ckpt=rdir / "stage2b" / "checkpoints" / "0000040.pt", head_ema="none", c0="", p50=False),
+            dict(v="s2b_105k", ckpt=rdir / "stage2b" / "checkpoints" / "0000040.pt", head_ema="ema_0999", c0="", p50=False),
             dict(v="s2c", ckpt=rdir / "stage1" / "checkpoints" / "0000020.pt", head_ema="none", c0=str(rdir / "stage2c" / "c0_gen_10k.pt"), p50=False),
         ]
     return [
         dict(v="s2a", ckpt=rdir / "stage2a" / "checkpoints" / "0105000.pt", head_ema="ema_0999", c0="", p50=False),
-        dict(v="s2b_105k", ckpt=rdir / "stage2b" / "checkpoints" / "0105000.pt", head_ema="none", c0="", p50=True),
-        dict(v="s2b_110k", ckpt=rdir / "stage2b" / "checkpoints" / "0110000.pt", head_ema="none", c0="", p50=True),
-        dict(v="s2b_115k", ckpt=rdir / "stage2b" / "checkpoints" / "0115000.pt", head_ema="none", c0="", p50=True),
-        dict(v="s2b_hi110k", ckpt=rdir / "stage2b_hi" / "checkpoints" / "0110000.pt", head_ema="none", c0="", p50=True),
+        dict(v="s2b_105k", ckpt=rdir / "stage2b" / "checkpoints" / "0105000.pt", head_ema="ema_0999", c0="", p50=True),
+        dict(v="s2b_110k", ckpt=rdir / "stage2b" / "checkpoints" / "0110000.pt", head_ema="ema_0999", c0="", p50=True),
+        dict(v="s2b_115k", ckpt=rdir / "stage2b" / "checkpoints" / "0115000.pt", head_ema="ema_0999", c0="", p50=True),
+        dict(v="s2b_hi110k", ckpt=rdir / "stage2b_hi" / "checkpoints" / "0110000.pt", head_ema="ema_0999", c0="", p50=True),
         dict(v="s2c", ckpt=rdir / "stage1" / "checkpoints" / "0100000.pt", head_ema="none", c0=str(rdir / "stage2c" / "c0_gen_10k.pt"), p50=True, c0_50k=str(rdir / "stage2c" / "c0_gen_50k.pt")),
     ]
 

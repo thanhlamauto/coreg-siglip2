@@ -24,7 +24,7 @@ import torch.nn as nn
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from models_fast import apply_reference_rms_constraint, param_checksum  # noqa: E402
+from models_fast import SD_VAE_SCALE, apply_reference_rms_constraint, param_checksum  # noqa: E402
 from online_prior import (  # noqa: E402
     DEFAULT_PRIOR_CFG,
     AdaLNResMLPPrior,
@@ -34,6 +34,7 @@ from online_prior import (  # noqa: E402
     prior_fm_loss,
     sample_prior_euler,
 )
+from train_1stage_online import _decode_moments_to_z0  # noqa: E402
 import jobs_20261225  # noqa: E402
 
 
@@ -185,10 +186,26 @@ def test_job_dag() -> None:
     print(f"[PASS] jobs_20261225 DAG validated ({len(jobs)} jobs/run)")
 
 
+def test_moments_decode_std_not_logvar() -> None:
+    torch.manual_seed(0)
+    m_zero = torch.cat([torch.full((4, 4, 32, 32), 1.5), torch.zeros((4, 4, 32, 32))], dim=1)
+    z_zero = _decode_moments_to_z0(m_zero)
+    expected = torch.full((4, 4, 32, 32), 1.5 * SD_VAE_SCALE)
+    assert torch.allclose(z_zero, expected, atol=1e-6), "Moments decoder treated std=0 as logvar!"
+
+    m_std = torch.cat([torch.zeros((64, 4, 32, 32)), torch.full((64, 4, 32, 32), 0.25)], dim=1)
+    emp_std = float(_decode_moments_to_z0(m_std).std().item())
+    assert 0.22 * SD_VAE_SCALE <= emp_std <= 0.28 * SD_VAE_SCALE, (
+        f"Expected empirical std ~{0.25 * SD_VAE_SCALE:.5f}, got {emp_std:.5f}"
+    )
+    print(f"[PASS] [mean, std] latent decode (emp_std={emp_std:.5f}) OK")
+
+
 if __name__ == "__main__":
     test_exact_param_count()
     test_zero_gradient_leak()
     test_1stage_warmup_and_postwarmup()
     test_sampling_cfg_val_loss_and_ckpt()
     test_job_dag()
+    test_moments_decode_std_not_logvar()
     print("ALL 1-STAGE ONLINE PRIOR CPU TESTS PASSED!")
