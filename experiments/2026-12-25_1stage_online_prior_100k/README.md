@@ -1,0 +1,19 @@
+# 2026-12-25 — 1-Stage Decoupled Co-Evolution (`Option 1 + 13.53M Online Detached Prior`)
+
+Single-stage, zero-waste, 100%-offline implementation of **Decoupled Co-Evolution**:
+- **Adaptive DINOv2-B/14** (`blocks 8..11 + norm + mu_head` + per-sample `SC`), updated ONLY by `L_img` (+ indirect REPA).
+- **`SiT-B/2` / `SiT-XL/2` REG backbone** with `compute_v_cls=False` (`final_linear_cls` & `L_sem` physically skipped, `p_drop_c=0.0`).
+- **Online Detached Flow Prior** (`AdaLNResMLPPrior`, exact **`13,526,528` params**, `p_drop_y=0.10`, `K=4` time-samples/step, `lr_prior=3e-4` constant, `EMA_prior=0.999`), trained strictly on `c0.detach()` (0.000 gradient to DINO/SiT).
+- Unlocks **`Prior-CFG` (`+0 SiT NFEs`!)** directly from every 1-stage checkpoint (`50K` & `100K`) with **zero Stage 2 wait**.
+
+## Quickstart
+
+See [`AGENT.md`](AGENT.md) for the complete handbook.
+
+```bash
+cd experiments/2026-12-25_1stage_online_prior_100k
+ROOT=/path/to/data bash run.sh selftest              # CPU invariants verification
+ROOT=/path/to/data bash run.sh online_13m_b test     # 20-step GPU smoke + N=64 eval
+ROOT=/path/to/data bash run.sh online_13m_b all      # SiT-B/2 0->100K + 50K/100K eval
+ROOT=/path/to/data bash run.sh online_13m_xl all     # Optional SiT-XL/2
+```

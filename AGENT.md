@@ -1,12 +1,14 @@
 # AGENT.md
 
-Active experiment campaign: **[`experiments/2026-12-23_nolsem_sc_100k/AGENT.md`](experiments/2026-12-23_nolsem_sc_100k/AGENT.md)**
+Active experiment campaign: **[`experiments/2026-12-25_1stage_online_prior_100k/AGENT.md`](experiments/2026-12-25_1stage_online_prior_100k/AGENT.md)**
 
 Before running any training, evaluation, or asset download command, read that file completely. It contains:
-- Exact scientific goals & 4 training runs (`run1_b`, `run1_xl`, `run2_full_sc_b`, `run3_norepa_b`)
-- Zero-waste computation-path guarantees (no unused branch behind `lambda=0` / `beta=0`)
-- Exact offline setup, Slurm / bare-CUDA commands, smoke-test gate, and collapse watchpoints
-- Unified evaluation matrix (`α`-sweep, `SDE-250 FID-50K`, `CFG_c` vs `class-CFG`, `gt_corrupted` Oracle, Eigenbands & Cross-`Ridge R²`)
+- Exact **1-Stage Decoupled Co-Evolution (`Option 1 + 13.53M Online Detached Prior`)** spec (`online_13m_b`, optional `online_13m_xl`)
+- Zero-waste computation-path & zero-gradient-leak guarantees (`0.000` grad from `L_prior` to DINO/SiT, no `L_sem`, no Stage 2 wait)
+- Exact offline setup, CPU `selftest`, GPU smoke-test, train/eval/resume, and `finetune-audit` commands
+- Evaluation matrix (`Oracle` vs `Online Prior`, `Prior-CFG` `+0 SiT NFEs`, `α`-sweep, `SDE-250 FID-50K`, `CFG_c` vs `class-CFG`, `Anatomy`)
 - Exact output files to send back
 
-Archived campaign (`2026-12-20`): [`experiments/2026-12-20_siglip2_sitl/README.md`](experiments/2026-12-20_siglip2_sitl/README.md).
+Previous campaigns:
+- `2026-12-23` (2-stage No-`L_sem` + SC suite): [`experiments/2026-12-23_nolsem_sc_100k/AGENT.md`](experiments/2026-12-23_nolsem_sc_100k/AGENT.md)
+- `2026-12-20` (SigLIP2 / `SiT-L/2`): [`experiments/2026-12-20_siglip2_sitl/README.md`](experiments/2026-12-20_siglip2_sitl/README.md)

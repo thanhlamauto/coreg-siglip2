@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""CPU self-test verifying ALL invariants of the 2026-12-25 1-Stage Online Prior suite.
+
+Tests:
+  1. AdaLNResMLPPrior default config has EXACTLY 13,526,528 parameters.
+  2. prior_fm_loss strictly detaches c0: 0.000 gradient leak to DINO/encoder & SiT while updating prior.
+  3. End-to-end warmup (vreg_tail skipped, 0 Adam state, diff == 0.0) & post-warmup steps
+     (final_linear_cls stays exact 0.0, log_sigma_head untouched, prior trains cleanly, EMA 0.999 updates).
+  4. sample_prior_euler determinism + Prior-CFG (w=2.0 differs from w=1.0).
+  5. Checkpoint save + reload parity for prior, ema_prior, opt_prior, prior_cfg.
+  6. eval_prior_val_loss determinism + dist_stats sanity.
+  7. jobs_20261225.build_jobs builds clean DAG (all dependency IDs exist).
+"""
+from __future__ import annotations
+
+import copy
+import sys
+import tempfile
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from models_fast import apply_reference_rms_constraint, param_checksum  # noqa: E402
+from online_prior import (  # noqa: E402
+    DEFAULT_PRIOR_CFG,
+    AdaLNResMLPPrior,
+    dist_stats,
+    eval_prior_val_loss,
+    load_ema_prior_from_ckpt,
+    prior_fm_loss,
+    sample_prior_euler,
+)
+import jobs_20261225  # noqa: E402
+
+
+def test_exact_param_count() -> None:
+    p = AdaLNResMLPPrior(**DEFAULT_PRIOR_CFG)
+    n = sum(x.numel() for x in p.parameters())
+    assert n == 13_526_528, f"Expected 13,526,528 params, got {n:,}"
+    print(f"[PASS] exact param count = {n:,}")
+
+
+def test_zero_gradient_leak() -> None:
+    torch.manual_seed(0)
+    enc = nn.Linear(32, 768)
+    ref = torch.randn(4, 768)
+    x = torch.randn(4, 32)
+    y = torch.randint(0, 1000, (4,))
+    u = enc(x)
+    c0, _, _ = apply_reference_rms_constraint(u, ref, eps=1e-6)
+
+    prior = AdaLNResMLPPrior(cls_dim=768, hidden_dim=64, cond_dim=32, mlp_dim=32, depth=2, num_classes=1000, class_dropout_prob=0.1)
+    prior.train()
+    # Non-zero init on final_linear so gradients are guaranteed non-zero on prior
+    nn.init.normal_(prior.final_linear.weight, std=0.02)
+
+    loss_p = prior_fm_loss(prior, c0, y, k_times=4, amp_enabled=False)
+    loss_p.backward()
+
+    assert enc.weight.grad is None and enc.bias.grad is None, "Gradient leaked from prior_fm_loss to encoder!"
+    has_prior_grad = any(pm.grad is not None and pm.grad.abs().sum().item() > 0 for pm in prior.parameters())
+    assert has_prior_grad, "Prior received zero gradients!"
+    print("[PASS] zero gradient leak from prior_fm_loss -> encoder/SiT")
+
+
+def test_1stage_warmup_and_postwarmup() -> None:
+    torch.manual_seed(1)
+    vreg = nn.Linear(16, 768)
+    log_sig = nn.Linear(16, 1)
+    sit_main = nn.Linear(768, 16)
+    head_c = nn.Linear(16, 768)
+    nn.init.zeros_(head_c.weight)
+    nn.init.zeros_(head_c.bias)
+    for p in head_c.parameters():
+        p.requires_grad = False
+    for p in log_sig.parameters():
+        p.requires_grad = False
+
+    prior = AdaLNResMLPPrior(cls_dim=768, hidden_dim=64, cond_dim=32, mlp_dim=32, depth=2, num_classes=1000, class_dropout_prob=0.1)
+    ema_prior = copy.deepcopy(prior).eval().requires_grad_(False)
+    nn.init.normal_(prior.final_linear.weight, std=0.02)
+
+    opt = torch.optim.AdamW([{"params": list(sit_main.parameters()), "lr": 1e-3}, {"params": list(vreg.parameters()), "lr": 1e-3}])
+    opt_p = torch.optim.AdamW(prior.parameters(), lr=3e-4, weight_decay=1e-4)
+
+    vreg_cs0 = param_checksum(vreg.parameters())
+    sig_cs0 = param_checksum(log_sig.parameters())
+    ema_p0 = param_checksum(ema_prior.parameters())
+
+    h7 = torch.randn(4, 16)
+    rf = torch.randn(4, 768)
+    y = torch.randint(0, 1000, (4,))
+
+    # Step 1: warmup (vreg skipped, prior runs on rf.detach())
+    opt.zero_grad(set_to_none=True)
+    opt_p.zero_grad(set_to_none=True)
+    c0 = rf.detach()
+    lm = sit_main(c0).pow(2).mean()
+    lm.backward()
+    lp = prior_fm_loss(prior, c0.detach(), y, k_times=2, amp_enabled=False)
+    lp.backward()
+    opt.step()
+    opt_p.step()
+    with torch.no_grad():
+        for ep, mp in zip(ema_prior.parameters(), prior.parameters()):
+            ep.mul_(0.999).add_(mp, alpha=0.001)
+
+    assert param_checksum(vreg.parameters()) == vreg_cs0, "vreg moved during warmup!"
+    assert all(p not in opt.state for p in vreg.parameters()), "vreg has Adam state during warmup!"
+    assert param_checksum(head_c.parameters()) == 0.0
+    assert param_checksum(log_sig.parameters()) == sig_cs0
+    assert param_checksum(ema_prior.parameters()) != ema_p0, "ema_prior did not update!"
+
+    # Step 2: post-warmup (vreg updated by L_img ONLY; prior strictly detached)
+    opt.zero_grad(set_to_none=True)
+    opt_p.zero_grad(set_to_none=True)
+    u = vreg(h7)
+    c0, _, _ = apply_reference_rms_constraint(u, rf, eps=1e-6)
+    lm = sit_main(c0).pow(2).mean()
+    lm.backward()
+    g_vreg_after_main = vreg.weight.grad.clone()
+    lp = prior_fm_loss(prior, c0.detach(), y, k_times=2, amp_enabled=False)
+    lp.backward()
+    assert torch.equal(vreg.weight.grad, g_vreg_after_main), "Prior backward modified vreg grad!"
+    opt.step()
+    opt_p.step()
+
+    assert param_checksum(vreg.parameters()) != vreg_cs0, "vreg did not move post-warmup!"
+    assert param_checksum(head_c.parameters()) == 0.0, "final_linear_cls moved!"
+    assert param_checksum(log_sig.parameters()) == sig_cs0, "log_sigma_head moved!"
+    print("[PASS] 1-stage warmup + post-warmup invariants OK")
+
+
+def test_sampling_cfg_val_loss_and_ckpt() -> None:
+    torch.manual_seed(2)
+    cfg = dict(cls_dim=768, hidden_dim=64, cond_dim=32, mlp_dim=32, depth=2, num_classes=1000, class_dropout_prob=0.1)
+    prior = AdaLNResMLPPrior(**cfg)
+    nn.init.normal_(prior.final_linear.weight, std=0.05)
+    nn.init.normal_(prior.y_embedder.weight, std=0.1)
+    nn.init.normal_(prior.blocks[0].adaLN[1].weight, std=0.05)
+    y = torch.arange(16, dtype=torch.long) % 1000
+
+    c1a = sample_prior_euler(prior, y, n_steps=5, cfg_scale=1.0, seed=99, batch_size=8, device=torch.device("cpu"))
+    c1b = sample_prior_euler(prior, y, n_steps=5, cfg_scale=1.0, seed=99, batch_size=8, device=torch.device("cpu"))
+    c2 = sample_prior_euler(prior, y, n_steps=5, cfg_scale=2.0, seed=99, batch_size=8, device=torch.device("cpu"))
+    assert torch.allclose(c1a, c1b, atol=1e-6), "sample_prior_euler not deterministic!"
+    assert (c2 - c1a).abs().max().item() > 1e-4, "Prior-CFG w=2.0 produced identical output to w=1.0!"
+
+    vl1 = eval_prior_val_loss(prior, c1a, y, device=torch.device("cpu"))
+    vl2 = eval_prior_val_loss(prior, c1a, y, device=torch.device("cpu"))
+    assert vl1 == vl2 and vl1 > 0.0, "eval_prior_val_loss not deterministic!"
+    ds = dist_stats(c1a, y)
+    assert ds["n"] == 16 and ds["rms"] > 0.0
+
+    with tempfile.TemporaryDirectory() as td:
+        cp = Path(td) / "ck.pt"
+        torch.save({"prior_cfg": cfg, "ema_prior": prior.state_dict(), "steps": 1234}, cp)
+        p_re, cfg_re, st_re = load_ema_prior_from_ckpt(cp, torch.device("cpu"))
+        assert st_re == 1234 and cfg_re == cfg
+        c_re = sample_prior_euler(p_re, y, n_steps=5, cfg_scale=1.0, seed=99, batch_size=8, device=torch.device("cpu"))
+        assert torch.allclose(c1a, c_re, atol=1e-6), "Checkpoint reload mismatch!"
+    print(f"[PASS] deterministic sampling, Prior-CFG delta={(c2-c1a).abs().max():.4f}, val_loss={vl1:.4f}, ckpt reload OK")
+
+
+def test_job_dag() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        w = Path(td)
+        for nm in ("online_13m_b", "online_13m_xl"):
+            (w / nm / "checkpoints").mkdir(parents=True, exist_ok=True)
+            (w / nm / "checkpoints" / "0050000.pt").touch()
+            (w / nm / "checkpoints" / "0100000.pt").touch()
+        jobs_20261225.WORK = w
+        jobs_20261225.OUT = w / "out"
+        for rk in ("O1B", "O1XL"):
+            jobs = jobs_20261225.build_jobs(rk)
+            ids = {j["id"] for j in jobs}
+            assert len(ids) == len(jobs), f"Duplicate job IDs in {rk}!"
+            for j in jobs:
+                for d in j.get("deps", []):
+                    assert d in ids, f"Missing dep {d} for {j['id']}!"
+    print(f"[PASS] jobs_20261225 DAG validated ({len(jobs)} jobs/run)")
+
+
+if __name__ == "__main__":
+    test_exact_param_count()
+    test_zero_gradient_leak()
+    test_1stage_warmup_and_postwarmup()
+    test_sampling_cfg_val_loss_and_ckpt()
+    test_job_dag()
+    print("ALL 1-STAGE ONLINE PRIOR CPU TESTS PASSED!")

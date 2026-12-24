@@ -4,9 +4,10 @@ This repository contains self-contained, 100%-offline-capable experiment suites 
 
 | Date | Folder | Summary | Status |
 |---|---|---|---|
-| **2026-12-23** | [`experiments/2026-12-23_nolsem_sc_100k/`](experiments/2026-12-23_nolsem_sc_100k/) | Ultra-optimized zero-waste 100K suite: **Run 1** (`SiT-B/2` No-`L_sem`+SC `0→100K`), **Run 1-XL** (`SiT-XL/2` `0→100K`), **Run 2** (`CoREG-Full+SC` `0→100K`), **Run 3** (`No-L_sem+SC+No-REPA-to-DINO` `0→100K`, 1-bwd), Stage `2A/2B/2B-hi/2C`, unified `α`-sweep + `SDE-250 FID-50K` + `CFG_c` vs `class-CFG` + `Oracle` + Eigenband & Cross-`Ridge R²`. | **Active** |
+| **2026-12-25** | [`experiments/2026-12-25_1stage_online_prior_100k/`](experiments/2026-12-25_1stage_online_prior_100k/) | **1-Stage Decoupled Co-Evolution (`Option 1 + 13.53M Online Detached Prior`)**: single-stage `0→100K` (`SiT-B/2` & optional `SiT-XL/2`), zero `L_sem`/Stage 2 wait, `c0.detach()` (`0.000` grad to DINO/SiT), `K=4`, `lr_prior=3e-4` constant, `EMA_prior=0.999`, **`Prior-CFG` (`+0 SiT NFEs`)**, `Oracle` vs `Online Prior`, `CFG_c` vs `class-CFG`, `SDE-250 FID-50K`. | **Active** |
+| **2026-12-23** | [`experiments/2026-12-23_nolsem_sc_100k/`](experiments/2026-12-23_nolsem_sc_100k/) | Ultra-optimized zero-waste 100K 2-stage suite: **Run 1** (`SiT-B/2` No-`L_sem`+SC `0→100K`), **Run 1-XL** (`SiT-XL/2` `0→100K`), **Run 2** (`CoREG-Full+SC` `0→100K`), **Run 3** (`No-L_sem+SC+No-REPA-to-DINO` `0→100K`, 1-bwd), Stage `2A/2B/2B-hi/2C`. | Previous |
 | **2026-12-20** | [`experiments/2026-12-20_siglip2_sitl/`](experiments/2026-12-20_siglip2_sitl/) | SigLIP2 (`SiT-B/2`, 200K) & DINOv2 (`SiT-L/2`, 400K) CoREG-Full experiments + matched `dino_b_ref`. | Complete / Archived |
 
 ## For Agents / Colleagues
 
-Start with [`AGENT.md`](AGENT.md) (which routes directly to the active campaign's full handbook at [`experiments/2026-12-23_nolsem_sc_100k/AGENT.md`](experiments/2026-12-23_nolsem_sc_100k/AGENT.md)).
+Start with [`AGENT.md`](AGENT.md) (which routes directly to the active campaign's full handbook at [`experiments/2026-12-25_1stage_online_prior_100k/AGENT.md`](experiments/2026-12-25_1stage_online_prior_100k/AGENT.md)).
