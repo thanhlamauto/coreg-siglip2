@@ -68,7 +68,7 @@ if [[ "$WHAT" == test ]]; then
   export COREG_TEST=1
   STOP_S1=20; SAVE_STEPS="20"; EXTRA_FLAG="--smoke --warmup-steps 10"  # compiled, and crosses the end of warmup
 else
-  STOP_S1=100000; SAVE_STEPS="25000,50000,75000,100000"; EXTRA_FLAG=""
+  STOP_S1=100000; SAVE_STEPS="50000,100000"; EXTRA_FLAG=""
 fi
 
 prepare_caches() {

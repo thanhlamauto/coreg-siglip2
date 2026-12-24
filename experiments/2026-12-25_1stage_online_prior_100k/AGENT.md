@@ -1,6 +1,6 @@
 # AGENT.md — `2026-12-25` 1-Stage Decoupled Co-Evolution (`Option 1 + 13.53M Online Detached Prior`)
 
-This folder is a **self-contained, 100%-offline** campaign implementing **1-Stage Decoupled Co-Evolution** with an **exact `13,526,528`-parameter Online Detached Flow Prior** (`Option 1: p_drop_c = 0.0`). There is **NO Stage 2A/2B/2C post-hoc waiting step** — every checkpoint (`25K, 50K, 75K, 100K`) is directly evaluable with both unguided generation and **zero-NFE `Prior-CFG` (`+0 SiT NFEs`)**.
+This folder is a **self-contained, 100%-offline** campaign implementing **1-Stage Decoupled Co-Evolution** with an **exact `13,526,528`-parameter Online Detached Flow Prior** (`Option 1: p_drop_c = 0.0`). There is **NO Stage 2A/2B/2C post-hoc waiting step** — every checkpoint (`50K, 100K`) is directly evaluable with both unguided generation and **zero-NFE `Prior-CFG` (`+0 SiT NFEs`)**.
 
 ---
 
@@ -55,7 +55,7 @@ ROOT=/path/to/data bash run.sh online_13m_xl all
 ```
 
 ### Resuming / Checking Zero-Lag
-- Training automatically resumes from `$WORK/online_13m_b/checkpoints/latest.pt` (saves `model`, `ema`, `vreg_tail`, `prior`, `ema_prior`, `prior_cfg`, `opt`, `opt_prior`, per-rank RNG) every `2,500` steps + milestone checkpoints at `25K, 50K, 75K, 100K`.
+- Training automatically resumes from `$WORK/online_13m_b/checkpoints/latest.pt` (saves `model`, `ema`, `vreg_tail`, `prior`, `ema_prior`, `prior_cfg`, `opt`, `opt_prior`, per-rank RNG) every `2,500` steps + milestone checkpoints at `50K, 100K`.
 - **Optional zero-lag audit** (freeze DINO at `100K`, fine-tune a copy of `ema_prior` for `+5K` steps on `200K` extracted pairs):
   ```bash
   source ./env.sh
