@@ -75,6 +75,20 @@ def log(msg: str, is_main: bool = True) -> None:
         print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def _wandb_log(wb_run: Any, data: dict[str, Any], step: int) -> None:
+    if wb_run is None:
+        return
+    try:
+        wb_run.log(data, step=step)
+    except Exception as e:
+        log(f"[wandb warn] log failed at step {step}: {e}", True)
+
+
+def _cosine_lr(step_1based: int, total_steps: int, base_lr: float, min_lr: float) -> float:
+    frac = min(max(float(step_1based) / float(max(total_steps, 1)), 0.0), 1.0)
+    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * frac))
+
+
 def _decode_moments_to_z0(lat_raw: torch.Tensor, scale: float = SD_VAE_SCALE) -> torch.Tensor:
     """Sample SD-VAE latent z_0 from cached fp16 [mean, std] (B, 8, 32, 32) or (B, 4, 32, 32) directly."""
     lf = lat_raw.float()
@@ -162,6 +176,13 @@ def main() -> None:
     ap.add_argument("--wd-prior", type=float, default=1e-4)
     ap.add_argument("--ema-prior", type=float, default=0.999)
     ap.add_argument("--prior-start-step", type=int, default=0)
+    ap.add_argument("--prior-cooldown-steps", type=int, default=0, help="Extra frozen-DINO prior-only cosine cooldown steps after stop-step")
+    ap.add_argument("--prior-cooldown-min-lr", type=float, default=1e-5)
+    # Optional fault-tolerant rank-0 W&B logging
+    ap.add_argument("--wandb-project", default="")
+    ap.add_argument("--wandb-entity", default="")
+    ap.add_argument("--wandb-run-name", default="")
+    ap.add_argument("--wandb-id", default="")
     # Schedule & logging
     ap.add_argument("--save-steps", default="25000,50000,75000,100000")
     ap.add_argument("--ckpt-every", type=int, default=2_500)
@@ -258,12 +279,32 @@ def main() -> None:
         log(
             f"[start] run={args.run_name} arch={args.arch} world={world} local_bs={local_bs} mb={micro_bs} "
             f"stop={args.stop_step} p_drop_c={args.p_drop_c} prior={n_prior_params/1e6:.2f}M "
-            f"k={args.prior_k_times} lr_prior={args.lr_prior:.1e} ema_prior={args.ema_prior}",
+            f"k={args.prior_k_times} lr_prior={args.lr_prior:.1e} ema_prior={args.ema_prior} "
+            f"cooldown={args.prior_cooldown_steps}",
             is_main,
         )
 
+    wb_run: Any = None
+    if is_main and args.wandb_project:
+        try:
+            import wandb
+
+            wb_run = wandb.init(
+                project=args.wandb_project,
+                entity=(args.wandb_entity or None),
+                name=(args.wandb_run_name or args.run_name),
+                id=(args.wandb_id or None),
+                resume="allow",
+                config=cfg_save,
+            )
+            log(f"[wandb] initialized project={args.wandb_project} name={args.wandb_run_name or args.run_name} id={getattr(wb_run, 'id', None)}", is_main)
+        except Exception as e:
+            wb_run = None
+            log(f"[wandb warn] init skipped: {e}", is_main)
+
     # Resolve checkpoint (resume latest.pt > --init-from)
     cur_step = 0
+    prior_cooldown_done = 0
     local_latest = ckpt_dir / "latest.pt"
     src_ckpt: Path | None = None
     if (not args.smoke) and local_latest.is_file() and local_latest.stat().st_size > 100_000_000:
@@ -289,10 +330,18 @@ def main() -> None:
         if ck.get("ema_prior") is not None:
             ema_prior.load_state_dict(strip_sd_keys(ck["ema_prior"]), strict=True)
         cur_step = int(ck.get("steps", 0))
-        log(f"[load] {src_ckpt} step={cur_step} has_prior={ck.get('prior') is not None}", is_main)
+        prior_cooldown_done = int(ck.get("prior_cooldown_done", 0))
+        log(
+            f"[load] {src_ckpt} step={cur_step} has_prior={ck.get('prior') is not None} "
+            f"cooldown_done={prior_cooldown_done}",
+            is_main,
+        )
 
     if args.smoke:
         args.stop_step = cur_step + 20
+        target_cooldown_steps = min(max(0, args.prior_cooldown_steps), 5)
+    else:
+        target_cooldown_steps = max(0, args.prior_cooldown_steps)
 
     # Parameter groups (strictly separate optimizers for main vs online prior!)
     sit_all_params = list(raw_model.parameters())
@@ -554,6 +603,25 @@ def main() -> None:
         }
         with open(diag_p, "a") as f:
             f.write(json.dumps(rec) + "\n")
+        _wandb_log(
+            wb_run,
+            {
+                "diag/val_vloss_img": vl_ema["img"]["mean"],
+                "diag/val_vloss_img_null": vl_ema["img_null"]["mean"],
+                "diag/oracle_utility_img": vl_ema["oracle_utility"]["mean"],
+                "diag/val_loss_prior": rec["val_loss_prior"],
+                "diag/prior_gen_rms": rec["prior_gen_rms"],
+                "diag/prior_gen_mef": rec["prior_gen_mef"],
+                "diag/prior_gen_erank_pr": rec["prior_gen_erank_pr"],
+                "diag/raw_global_rms": ci["raw_global_rms"],
+                "diag/norm_global_rms": ci["norm_global_rms"],
+                "diag/mEf": ci["mEf"],
+                "diag/mu_effective_rank": ci["mu_effective_rank"],
+                "diag/cos_to_frozen_mean": ci["cos_to_frozen_mean"],
+                "diag/in500_wc_var_frac": rec["in500_wc_var_frac"],
+            },
+            step=st + prior_cooldown_done,
+        )
         log(
             f"[diag {st:>7d}] img={vl_ema['img']['mean']:.4f} null={vl_ema['img_null']['mean']:.4f} "
             f"orcU={vl_ema['oracle_utility']['mean']:+.4f} priorV={val_lp:.4f} "
@@ -588,6 +656,7 @@ def main() -> None:
                 "rng_per_rank": rng_pr,
                 "world_size": world,
                 "steps": st,
+                "prior_cooldown_done": prior_cooldown_done,
                 "mode": "1stage_online_prior",
                 "arch": args.arch,
                 "run_name": args.run_name,
@@ -781,6 +850,26 @@ def main() -> None:
                     ])
                 if state_dir:
                     (state_dir / f"{args.run_name}.alive").touch()
+                _wandb_log(
+                    wb_run,
+                    {
+                        "train/loss_img": vals["img"],
+                        "train/loss_repa": vals["repa"],
+                        "train/loss_main": vals["main"],
+                        "train/loss_prior": vals["prior"],
+                        "train/grad_norm_sit": gn_sit,
+                        "train/grad_norm_dino": gn_dino,
+                        "train/grad_norm_prior": gn_prior,
+                        "train/raw_rms": vals["raw_rms"],
+                        "train/norm_rms": vals["norm_rms"],
+                        "train/ref_rms": vals["ref_rms"],
+                        "train/mEf_batch": mef_b,
+                        "train/cos_frozen": vals["cos"],
+                        "train/steps_per_sec": sps,
+                        "train/peak_vram_gb": vram,
+                    },
+                    step=cur_step,
+                )
                 log(
                     f"[{args.run_name}] {cur_step:>6d}/{args.stop_step} img={vals['img']:.4f} repa={vals['repa']:.4f} "
                     f"prior={vals['prior']:.4f} gn={gn_sit:.2f}/{gn_dino:.2f}/{gn_prior:.2f} "
@@ -803,8 +892,113 @@ def main() -> None:
                 dist.barrier()
 
         if (not args.smoke) and (cur_step in save_steps):
-            save_ckpt(cur_step, f"{cur_step:07d}.pt")
+            if cur_step == args.stop_step and target_cooldown_steps > 0 and prior_cooldown_done < target_cooldown_steps:
+                save_ckpt(cur_step, f"{cur_step:07d}_precooldown.pt")
+            else:
+                save_ckpt(cur_step, f"{cur_step:07d}.pt")
         if (not args.smoke) and (cur_step % args.ckpt_every == 0 or cur_step == args.stop_step):
+            save_ckpt(cur_step, "latest.pt")
+
+    # Optional end-of-run frozen-DINO prior-only cosine cooldown
+    if target_cooldown_steps > 0 and prior_cooldown_done < target_cooldown_steps:
+        remaining_cd = target_cooldown_steps - prior_cooldown_done
+        log(
+            f"[cooldown] starting frozen-DINO prior cooldown: {prior_cooldown_done} -> {target_cooldown_steps} "
+            f"({remaining_cd} steps, lr {args.lr_prior:.1e} -> {args.prior_cooldown_min_lr:.1e})",
+            is_main,
+        )
+        sit_cd_cs0 = param_checksum(raw_model.parameters())
+        ema_cd_cs0 = param_checksum(ema_model.parameters())
+        vreg_cd_cs0 = param_checksum(vreg_tail.parameters())
+        vreg_tail.eval()
+        prior_model.train()
+        t_cd_log = time.time()
+        cd_since_log = 0
+        cd_loss_acc = torch.zeros((), device=dev, dtype=torch.float32)
+
+        for cd_idx in range(prior_cooldown_done, target_cooldown_steps):
+            try:
+                imgs_u8, _, y_all = next(data_iter)
+            except StopIteration:
+                data_iter = iter(loader)
+                imgs_u8, _, y_all = next(data_iter)
+            lr_now = _cosine_lr(cd_idx + 1, target_cooldown_steps, args.lr_prior, args.prior_cooldown_min_lr)
+            opt_prior.param_groups[0]["lr"] = lr_now
+            opt_prior.zero_grad(set_to_none=True)
+            cd_loss_acc.zero_()
+
+            for m0 in range(0, local_bs, micro_bs):
+                m1 = m0 + micro_bs
+                is_last_mb = m1 >= local_bs
+                scale_mb = float(micro_bs) / float(local_bs)
+                img_b = imgs_u8[m0:m1].to(dev, non_blocking=True)
+                y_b = y_all[m0:m1].to(dev, non_blocking=True, dtype=torch.long)
+
+                inp_dino = preprocess_u8_to_dino224(img_b, dino_mean, dino_std)
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+                    h7 = fwd_dino_early(inp_dino)
+                    h_cls_f, _ = fwd_repa_tail(h7)
+                    u_cur, _ = vreg_tail(h7)
+                c0, _, _ = apply_reference_rms_constraint(u_cur.float(), h_cls_f.float(), eps=1e-6)
+
+                prior_sync_ctx = ddp_prior.no_sync() if (is_ddp and not is_last_mb) else contextlib.nullcontext()
+                with prior_sync_ctx:
+                    loss_p = prior_fm_loss(
+                        fwd_prior_exec, c0.detach(), y_b, k_times=args.prior_k_times, amp_enabled=(dev.type == "cuda")
+                    )
+                    (loss_p * scale_mb).backward()
+                cd_loss_acc.add_(loss_p.detach(), alpha=scale_mb)
+
+            gn_p_cd_t = torch.nn.utils.clip_grad_norm_(prior_params, 1.0, foreach=True)
+            opt_prior.step()
+            update_ema_prior()
+            prior_cooldown_done = cd_idx + 1
+            cd_since_log += 1
+
+            want_cd_log = (prior_cooldown_done % args.log_every == 0) or (prior_cooldown_done == target_cooldown_steps)
+            if want_cd_log:
+                lp_val = float(cd_loss_acc.item())
+                gn_p_cd = float(gn_p_cd_t.item())
+                if not (math.isfinite(lp_val) and math.isfinite(gn_p_cd)):
+                    raise RuntimeError(f"Non-finite cooldown loss/grad at cd_step={prior_cooldown_done}: lp={lp_val} gn={gn_p_cd}")
+                now = time.time()
+                sps_cd = cd_since_log / max(now - t_cd_log, 1e-6)
+                if is_main:
+                    if state_dir:
+                        (state_dir / f"{args.run_name}.alive").touch()
+                    _wandb_log(
+                        wb_run,
+                        {
+                            "cooldown/loss_prior": lp_val,
+                            "cooldown/lr_prior": lr_now,
+                            "cooldown/grad_norm_prior": gn_p_cd,
+                            "cooldown/steps_per_sec": sps_cd,
+                        },
+                        step=cur_step + prior_cooldown_done,
+                    )
+                    log(
+                        f"[cooldown {prior_cooldown_done:>5d}/{target_cooldown_steps}] prior={lp_val:.4f} "
+                        f"lr={lr_now:.2e} gn={gn_p_cd:.2f} {sps_cd:.2f} it/s",
+                        is_main,
+                    )
+                t_cd_log = now
+                cd_since_log = 0
+
+            if (not args.smoke) and remaining_cd > args.ckpt_every and (prior_cooldown_done % args.ckpt_every == 0) and (prior_cooldown_done < target_cooldown_steps):
+                save_ckpt(cur_step, "latest.pt")
+
+        vreg_tail.train()
+        assert param_checksum(raw_model.parameters()) == sit_cd_cs0, "SiT moved during prior cooldown!"
+        assert param_checksum(ema_model.parameters()) == ema_cd_cs0, "EMA SiT moved during prior cooldown!"
+        assert param_checksum(vreg_tail.parameters()) == vreg_cd_cs0, "vreg_tail moved during prior cooldown!"
+        log(f"[audit cooldown end {prior_cooldown_done}] SiT/EMA/vreg_tail diff=0.0 OK", is_main)
+
+        if not args.smoke:
+            if is_main:
+                run_diag(cur_step)
+            if is_ddp:
+                dist.barrier()
+            save_ckpt(cur_step, f"{cur_step:07d}.pt")
             save_ckpt(cur_step, "latest.pt")
 
     assert param_checksum(repa_tail.parameters()) == repa_tail_cs0, "repa_tail drifted!"
@@ -815,10 +1009,18 @@ def main() -> None:
     if args.smoke or (cur_step not in save_steps):
         save_ckpt(cur_step, f"{cur_step:07d}.pt")
     if is_main and state_dir:
-        (state_dir / f"{args.run_name}.ended").write_text(f"finished@{cur_step}\n")
-    log(f"[DONE] {args.run_name} reached step {cur_step} in {(time.time() - t_start)/60:.1f} min", is_main)
+        (state_dir / f"{args.run_name}.ended").write_text(f"finished@{cur_step}+cd{prior_cooldown_done}\n")
+    log(
+        f"[DONE] {args.run_name} reached step {cur_step} (cooldown={prior_cooldown_done}) in {(time.time() - t_start)/60:.1f} min",
+        is_main,
+    )
     if is_ddp:
         dist.destroy_process_group()
+    if wb_run is not None:
+        try:
+            wb_run.finish()
+        except Exception as e:
+            log(f"[wandb warn] finish failed: {e}", True)
 
 
 if __name__ == "__main__":

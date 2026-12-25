@@ -54,6 +54,15 @@ DEFAULT_PRIOR_CFG: dict[str, Any] = {
     "num_classes": 1000,
     "class_dropout_prob": 0.1,
 }
+PRIOR_30M_CFG: dict[str, Any] = {
+    "cls_dim": 768,
+    "hidden_dim": 1024,
+    "cond_dim": 256,
+    "mlp_dim": 768,
+    "depth": 12,
+    "num_classes": 1000,
+    "class_dropout_prob": 0.1,
+}
 
 
 def log(msg: str) -> None:

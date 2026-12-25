@@ -23,8 +23,8 @@ Why this run exists (grounded in `P17v2`, `P19`, and the `100K` Oracle/Prior swe
 ### Zero-Waste Computation-Path Guarantees
 - `0→5K` warmup: `vreg_tail` fwd/bwd physically skipped (`diff == 0.0`, `0` AdamW entries at step `5000`).
 - Post-warmup: `MainNoClsWrapper` physically skips `final_linear_cls`, `eps_c - c0`, `L_sem`, and `log_sigma_head` (`final_linear_cls` checksum == `0.0` at exit).
-- Separate DDP wrappers (`ddp_sit_active`, `ddp_vreg_active`, `ddp_prior`) with `bf16_compress_hook` + `no_sync()` on non-final microbatches + `torch.compile`.
-- Zero synchronous HF/W&B calls inside training (`100%` offline); `dist.destroy_process_group()` called cleanly before exit.
+- Separate DDP wrappers (`ddp_sit_active`, `ddp_vreg_active`, `ddp_prior`) with `bf16_compress_hook` + `no_sync()` on non-final microbatches + `torch.compile` (**with `torch._dynamo.config.optimize_ddp = False`** to prevent 41.5% gradient corruption under `torch.compile(DDP)`).
+- Offline by default; set `ENABLE_WANDB=1` + `WANDB_PROJECT` / `WANDB_ENTITY` / `WANDB_RUN_NAME` / `WANDB_ID` to enable fault-tolerant rank-0 W&B logging (HF remains strictly offline inside training; `dist.destroy_process_group()` runs before `wb_run.finish()`).
 
 ---
 
@@ -52,6 +52,11 @@ ROOT=/path/to/data bash run.sh report
 
 # Optional: SiT-XL/2 (675M backbone -> 13.53M prior is only +2.0% params, ~0.11% FLOPs!)
 ROOT=/path/to/data bash run.sh online_13m_xl all
+
+# CoPrior-B/2 400K: 30.86M Online Prior + 10K frozen-DINO cosine cooldown (1e-5 min LR) + FID-50K eval
+ENABLE_WANDB=1 WANDB_PROJECT=ICML-REPA WANDB_ENTITY=icml_repa \
+  WANDB_RUN_NAME=coprior_30m_b_400k WANDB_ID=coprior-30m-b-400k-s0 \
+  ROOT=/path/to/data bash run.sh coprior_30m_b_400k all
 ```
 
 ### Resuming / Checking Zero-Lag
@@ -92,6 +97,15 @@ Automatically shards every `FID-50K` cell across all visible GPUs (`EVAL_SHARDS=
    - `SDE-250, α=8` (**`Prior-CFG w=1.5`**, `+0 SiT NFEs`)
    - `Euler-2, α=8` (`Online Prior w=1.0`, unguided)
    - `Euler-3, α=8` (`Online Prior w=1.0`, unguided)
+
+### C. `CoPrior-B/2 400K` (`COPRIOR_B400K`, `30.86M` Prior + `10K` Cooldown, all `FID-50K`)
+- Training: `SiT-B/2`, `400K` steps + `10K` frozen-DINO prior-only cosine cooldown (`3e-4 → 1e-5`). Saves resumable `0050000.pt`, `0100000.pt`, `0200000.pt`, `0400000_precooldown.pt`, `0400000.pt` (with cooled-down `ema_prior`), plus `latest.pt` every `2,500` steps.
+- Eval (`20` jobs @ `EVAL_SHARDS=1`, **`72` jobs @ `EVAL_SHARDS=4`**, `--compile-eval` enabled):
+  - **`50K / 100K / 200K`**: each runs `export_c0 50K w=1.0` + `SDE-250, α=1, w=1.0` (`FID-50K`).
+  - **`400K`**: `4` `export_c0 50K` (`w ∈ {1.0, 1.5, 2.0, 3.0}`) + `10` sharded `FID-50K` cells:
+    - Table 1A (`w=1`): `SDE-250 α=1`, `SDE-250 α=4`
+    - Table 1B (`Prior-CFG`, 1× SiT NFE): `SDE-250 α=1` × `w ∈ {1.5, 2.0, 3.0}`
+    - Table 2 (few-step, `α=8`): `Euler-5` (`w=1.0, 2.0, 3.0`), `Euler-3` (`w=2.0`), `Euler-2` (`w=2.0`)
 
 ---
 

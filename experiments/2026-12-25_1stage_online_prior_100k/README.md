@@ -12,8 +12,11 @@ See [`AGENT.md`](AGENT.md) for the complete handbook.
 
 ```bash
 cd experiments/2026-12-25_1stage_online_prior_100k
-ROOT=/path/to/data bash run.sh selftest              # CPU invariants verification
-ROOT=/path/to/data bash run.sh online_13m_b test     # 20-step GPU smoke + N=64 eval
-ROOT=/path/to/data bash run.sh online_13m_b all      # SiT-B/2 0->100K + 26-job eval
-ROOT=/path/to/data bash run.sh online_13m_xl all     # SiT-XL/2 0->100K + 5 sharded FID-50K cells (100K-only)
+ROOT=/path/to/data bash run.sh selftest                 # CPU invariants verification
+ROOT=/path/to/data bash run.sh online_13m_b test        # 20-step GPU smoke + N=64 eval
+ROOT=/path/to/data bash run.sh online_13m_b all         # SiT-B/2 0->100K + 26-job eval
+ROOT=/path/to/data bash run.sh online_13m_xl all        # SiT-XL/2 0->100K + 5 sharded FID-50K cells (100K-only)
+ROOT=/path/to/data bash run.sh coprior_30m_b_400k all   # CoPrior-B/2 0->400K + 10K cooldown (30.86M Prior) + FID-50K eval
 ```
+
+> **Note:** Both `train_1stage_online.py` and `../2026-12-23_nolsem_sc_100k/train_fast_sc.py` now set `torch._dynamo.config.optimize_ddp = False` before `torch.compile(DDP(...))` to prevent the 41.5% gradient corruption bug. Optional rank-0 W&B logging is enabled via `ENABLE_WANDB=1 WANDB_PROJECT=...`.

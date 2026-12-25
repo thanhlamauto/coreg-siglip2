@@ -4,6 +4,7 @@
 Supports runs:
   O1B  -> online_13m_b  (SiT-B/2, 13.53M Online Detached Prior, Option 1)
   O1XL -> online_13m_xl (SiT-XL/2, 13.53M Online Detached Prior, Option 1)
+  COPRIOR_B400K -> coprior_30m_b_400k (CoPrior-B/2, 30.86M Prior + 10K cooldown, 400K)
 
 Evaluates checkpoints directly from the single-stage run:
   - O1B (SiT-B/2, 26 jobs/run):
@@ -19,6 +20,9 @@ Evaluates checkpoints directly from the single-stage run:
         3. SDE-250 a=8 (Prior-CFG w=1.5, +0 SiT NFEs)
         4. Euler-2 a=8 (Online Prior w=1.0)
         5. Euler-3 a=8 (Online Prior w=1.0)
+  - COPRIOR_B400K (CoPrior-B/2, 400K, all FID-50K, multi-GPU sharded via EVAL_SHARDS):
+      50K / 100K / 200K (each: 1 export_c0 w=1.0 + 1 sharded FID-50K SDE-250 a=1 w=1.0)
+      400K (4 export_c0 w=1.0/1.5/2.0/3.0 + 10 sharded FID-50K cells covering Table 1 & Table 2)
 """
 from __future__ import annotations
 
@@ -47,6 +51,7 @@ TEST_MODE = os.environ.get("COREG_TEST", "0") == "1"
 RUN_MAP = {
     "O1B": ("online_13m_b", "B"),
     "O1XL": ("online_13m_xl", "XL"),
+    "COPRIOR_B400K": ("coprior_30m_b_400k", "B"),
 }
 
 
@@ -186,6 +191,90 @@ def build_jobs(run_key: str) -> list[dict[str, Any]]:
                 },
                 eval_shards,
             )
+        return jobs
+
+    if run_key == "COPRIOR_B400K":
+        if TEST_MODE:
+            ck = rdir / "checkpoints" / "0000020.pt"
+            if not ck.is_file():
+                return jobs
+            pdir = ev_dir / "prior_400k"
+            csv_p = ev_dir / "fid_400k.csv"
+            c0_w1 = str(pdir / "c0_gen_50k_w1.pt")
+            c0_w2 = str(pdir / "c0_gen_50k_w2.pt")
+            test_shards = min(eval_shards, 2) if eval_shards > 1 else 2
+            jobs.append({"id": "COPRIOR_B400K_test_exp_w1", "kind": "export_c0", "ckpt": str(ck), "out": c0_w1, "n": n_50k, "w": 1.0, "audit_real": "", "audit_out": "", "deps": []})
+            jobs.append({"id": "COPRIOR_B400K_test_exp_w2", "kind": "export_c0", "ckpt": str(ck), "out": c0_w2, "n": n_50k, "w": 2.0, "audit_real": "", "audit_out": "", "deps": []})
+            _append_fid_job_or_sharded(
+                jobs,
+                {"id": "COPRIOR_B400K_test_e2_a8_50k", "kind": "fid", "ckpt": str(ck), "tag": "coprior_w1_test", "configs": "euler:2", "n": n_50k, "alpha": 8.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": 16, "compile_eval": True, "deps": ["COPRIOR_B400K_test_exp_w1"]},
+                test_shards,
+            )
+            return jobs
+
+        # Intermediate milestones: CoPrior (alpha=1, w=1, SDE-250) FID-50K only
+        for step, ck_name, ktag in (
+            (50_000, "0050000.pt", "50k"),
+            (100_000, "0100000.pt", "100k"),
+            (200_000, "0200000.pt", "200k"),
+        ):
+            ck = rdir / "checkpoints" / ck_name
+            if not ck.is_file():
+                continue
+            pdir = ev_dir / f"prior_{ktag}"
+            csv_p = ev_dir / f"fid_{ktag}.csv"
+            c0_w1 = str(pdir / "c0_gen_50k_w1.pt")
+            exp_id = f"COPRIOR_B400K_{ktag}_exp50k_w1"
+            jobs.append({"id": exp_id, "kind": "export_c0", "ckpt": str(ck), "out": c0_w1, "n": n_50k, "w": 1.0, "audit_real": "", "audit_out": "", "deps": []})
+            _append_fid_job_or_sharded(
+                jobs,
+                {
+                    "id": f"COPRIOR_B400K_{ktag}_sde250_a1_w1_50k", "kind": "fid", "ckpt": str(ck),
+                    "tag": f"coprior_w1_{ktag}", "configs": "sde:250", "n": n_50k, "alpha": 1.0,
+                    "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p),
+                    "bs": bs, "compile_eval": True, "deps": [exp_id],
+                },
+                eval_shards,
+            )
+
+        # Final 400K milestone: full Table 1 & Table 2 CoPrior FID-50K suite (4 exports + 10 cells)
+        ck400 = rdir / "checkpoints" / "0400000.pt"
+        if ck400.is_file():
+            pdir = ev_dir / "prior_400k"
+            csv_p = ev_dir / "fid_400k.csv"
+            c0_map: dict[str, str] = {}
+            dep_map: dict[str, list[str]] = {}
+            for w, wt in ((1.0, "w1"), (1.5, "w1p5"), (2.0, "w2"), (3.0, "w3")):
+                c0_p = str(pdir / f"c0_gen_50k_{wt}.pt")
+                eid = f"COPRIOR_B400K_400k_exp50k_{wt}"
+                c0_map[wt] = c0_p
+                dep_map[wt] = [eid]
+                jobs.append({"id": eid, "kind": "export_c0", "ckpt": str(ck400), "out": c0_p, "n": n_50k, "w": w, "audit_real": "", "audit_out": "", "deps": []})
+            cells_400k = [
+                # Table 1A: Without guidance (SDE-250, w=1)
+                ("COPRIOR_B400K_400k_sde250_a1_w1_50k", "coprior_w1_400k", "sde:250", 1.0, "w1"),
+                ("COPRIOR_B400K_400k_sde250_a4_w1_50k", "coprior_w1_400k", "sde:250", 4.0, "w1"),
+                # Table 1B: With Prior-CFG (SDE-250, 1x SiT NFE)
+                ("COPRIOR_B400K_400k_sde250_a1_pcfg_w1p5_50k", "coprior_pcfg_w1p5_400k", "sde:250", 1.0, "w1p5"),
+                ("COPRIOR_B400K_400k_sde250_a1_pcfg_w2_50k", "coprior_pcfg_w2_400k", "sde:250", 1.0, "w2"),
+                ("COPRIOR_B400K_400k_sde250_a1_pcfg_w3_50k", "coprior_pcfg_w3_400k", "sde:250", 1.0, "w3"),
+                # Table 2: Few-step (Euler-5/3/2, alpha=8)
+                ("COPRIOR_B400K_400k_e5_a8_w1_50k", "coprior_w1_400k", "euler:5", 8.0, "w1"),
+                ("COPRIOR_B400K_400k_e5_a8_pcfg_w2_50k", "coprior_pcfg_w2_400k", "euler:5", 8.0, "w2"),
+                ("COPRIOR_B400K_400k_e5_a8_pcfg_w3_50k", "coprior_pcfg_w3_400k", "euler:5", 8.0, "w3"),
+                ("COPRIOR_B400K_400k_e3_a8_pcfg_w2_50k", "coprior_pcfg_w2_400k", "euler:3", 8.0, "w2"),
+                ("COPRIOR_B400K_400k_e2_a8_pcfg_w2_50k", "coprior_pcfg_w2_400k", "euler:2", 8.0, "w2"),
+            ]
+            for jid, tag, cfgs, alpha, wt in cells_400k:
+                _append_fid_job_or_sharded(
+                    jobs,
+                    {
+                        "id": jid, "kind": "fid", "ckpt": str(ck400), "tag": tag, "configs": cfgs,
+                        "n": n_50k, "alpha": alpha, "guidance": "none", "w": 1.0,
+                        "c0": c0_map[wt], "csv": str(csv_p), "bs": bs, "compile_eval": True, "deps": dep_map[wt],
+                    },
+                    eval_shards,
+                )
         return jobs
 
     ckpts = [(20, "0000020.pt", "fid_100k.csv")] if TEST_MODE else [

@@ -16,14 +16,18 @@ export GD_DIR="${GD_DIR:-$ROOT/repos/guided-diffusion}"
 export PYBIN="${PYBIN:-$ROOT/venv/bin/python}"
 export ADM_PYTHON="${ADM_PYTHON:-$ROOT/venv_adm/bin/python}"
 
-# Strictly offline during training & eval: zero network access, zero HF/W&B tokens.
+# Strictly offline during training & eval by default (zero network access, zero HF/W&B tokens).
+# Set ENABLE_WANDB=1 to allow rank-0 W&B logging (HF remains strictly offline inside training).
 export HF_HOME="${COREG_HF_HOME:-$ROOT/hf}"
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export HF_HUB_DISABLE_TELEMETRY=1
 export DIFFUSERS_OFFLINE=1
-export WANDB_MODE=disabled
-unset HF_TOKEN DATA_HF_TOKEN WANDB_API_KEY
+if [[ "${ENABLE_WANDB:-0}" != "1" ]]; then
+  export WANDB_MODE=disabled
+  unset WANDB_API_KEY
+fi
+unset HF_TOKEN DATA_HF_TOKEN
 
 export PYTHONUNBUFFERED=1
 export TF_CPP_MIN_LOG_LEVEL=2

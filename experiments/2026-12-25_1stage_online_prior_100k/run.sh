@@ -6,6 +6,7 @@
 #   ROOT=/path/to/data bash run.sh selftest
 #   ROOT=/path/to/data bash run.sh online_13m_b [all|train|eval|test]
 #   ROOT=/path/to/data bash run.sh online_13m_xl [all|train|eval|test]
+#   ROOT=/path/to/data bash run.sh coprior_30m_b_400k [all|train|eval|test]
 #   ROOT=/path/to/data bash run.sh status | report
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -43,8 +44,9 @@ EXP="${1:-}"; WHAT="${2:-all}"
 [[ "$WHAT" =~ ^(all|train|eval|test)$ ]] || usage
 
 case "$EXP" in
-  online_13m_b)  KEY=O1B  NAME=online_13m_b  ARCH=B  ;;
-  online_13m_xl) KEY=O1XL NAME=online_13m_xl ARCH=XL ;;
+  online_13m_b)       KEY=O1B           NAME=online_13m_b       ARCH=B  ;;
+  online_13m_xl)      KEY=O1XL          NAME=online_13m_xl      ARCH=XL ;;
+  coprior_30m_b_400k) KEY=COPRIOR_B400K NAME=coprior_30m_b_400k ARCH=B  ;;
   *) usage ;;
 esac
 
@@ -64,7 +66,17 @@ if [[ "$WHAT" == test ]]; then  # never share .done files, 64-sample priors or C
 fi
 LOG="$OUT/logs/${EXP}"
 
-if [[ "$WHAT" == test ]]; then
+PRIOR_ARGS=()
+if [[ "$EXP" == "coprior_30m_b_400k" ]]; then
+  if [[ "$WHAT" == test ]]; then
+    export COREG_TEST=1
+    STOP_S1=20; SAVE_STEPS="20"; EXTRA_FLAG="--smoke --warmup-steps 10"  # compiled, and crosses the end of warmup
+    PRIOR_ARGS=(--prior-hidden 1024 --prior-cond 256 --prior-mlp 768 --prior-depth 12 --prior-cooldown-steps 5)
+  else
+    STOP_S1=400000; SAVE_STEPS="50000,100000,200000,400000"; EXTRA_FLAG=""
+    PRIOR_ARGS=(--prior-hidden 1024 --prior-cond 256 --prior-mlp 768 --prior-depth 12 --prior-cooldown-steps 10000 --diag-every 10000)
+  fi
+elif [[ "$WHAT" == test ]]; then
   export COREG_TEST=1
   STOP_S1=20; SAVE_STEPS="20"; EXTRA_FLAG="--smoke --warmup-steps 10"  # compiled, and crosses the end of warmup
 else
@@ -79,17 +91,24 @@ run_train() {
   local rdir="$WORK/$NAME"
   local init_arg=()
   [[ -n "${INIT_FROM:-}" ]] && init_arg=(--init-from "$INIT_FROM")
-  echo "[$EXP] 1-Stage Online Prior (arch=$ARCH, 13.53M prior, p_drop_c=0.0, k=4) on GPUs $TRAIN_GPUS -> $rdir"
+  local wandb_args=()
+  [[ -n "${WANDB_PROJECT:-}" ]]  && wandb_args+=(--wandb-project "$WANDB_PROJECT")
+  [[ -n "${WANDB_ENTITY:-}" ]]   && wandb_args+=(--wandb-entity "$WANDB_ENTITY")
+  [[ -n "${WANDB_RUN_NAME:-}" ]] && wandb_args+=(--wandb-run-name "$WANDB_RUN_NAME")
+  [[ -n "${WANDB_ID:-}" ]]       && wandb_args+=(--wandb-id "$WANDB_ID")
+  local plabel="13.53M prior"
+  [[ "$EXP" == "coprior_30m_b_400k" ]] && plabel="30.86M prior + 10K cooldown"
+  echo "[$EXP] 1-Stage Online Prior (arch=$ARCH, $plabel, p_drop_c=0.0, k=4) on GPUs $TRAIN_GPUS -> $rdir"
   if (( NT > 1 )); then
     CUDA_VISIBLE_DEVICES="$TRAIN_GPUS" "$PYBIN" -m torch.distributed.run --standalone --nproc_per_node="$NT" \
       train_1stage_online.py --arch "$ARCH" --run-name "$NAME" --run-dir "$rdir" \
       --data-dir "$DATA_DIR" --eval-dir "$EVAL_DIR" --repa-dir "$REPA_DIR" --state-dir "$OUT/train_state" \
-      --stop-step "$STOP_S1" --save-steps "$SAVE_STEPS" "${init_arg[@]}" $EXTRA_FLAG
+      --stop-step "$STOP_S1" --save-steps "$SAVE_STEPS" "${PRIOR_ARGS[@]}" "${init_arg[@]}" "${wandb_args[@]}" $EXTRA_FLAG
   else
     CUDA_VISIBLE_DEVICES="$TRAIN_GPUS" "$PYBIN" \
       train_1stage_online.py --arch "$ARCH" --run-name "$NAME" --run-dir "$rdir" \
       --data-dir "$DATA_DIR" --eval-dir "$EVAL_DIR" --repa-dir "$REPA_DIR" --state-dir "$OUT/train_state" \
-      --stop-step "$STOP_S1" --save-steps "$SAVE_STEPS" "${init_arg[@]}" $EXTRA_FLAG
+      --stop-step "$STOP_S1" --save-steps "$SAVE_STEPS" "${PRIOR_ARGS[@]}" "${init_arg[@]}" "${wandb_args[@]}" $EXTRA_FLAG
   fi
 }
 

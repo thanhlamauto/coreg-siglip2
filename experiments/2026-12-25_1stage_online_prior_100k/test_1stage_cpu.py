@@ -28,6 +28,7 @@ sys.path.insert(0, str(HERE))
 from models_fast import SD_VAE_SCALE, apply_reference_rms_constraint, param_checksum  # noqa: E402
 from online_prior import (  # noqa: E402
     DEFAULT_PRIOR_CFG,
+    PRIOR_30M_CFG,
     AdaLNResMLPPrior,
     dist_stats,
     eval_prior_val_loss,
@@ -35,7 +36,7 @@ from online_prior import (  # noqa: E402
     prior_fm_loss,
     sample_prior_euler,
 )
-from train_1stage_online import _decode_moments_to_z0  # noqa: E402
+from train_1stage_online import _cosine_lr, _decode_moments_to_z0  # noqa: E402
 from eval_unified import _shard_bounds  # noqa: E402
 import jobs_20261225  # noqa: E402
 
@@ -44,7 +45,21 @@ def test_exact_param_count() -> None:
     p = AdaLNResMLPPrior(**DEFAULT_PRIOR_CFG)
     n = sum(x.numel() for x in p.parameters())
     assert n == 13_526_528, f"Expected 13,526,528 params, got {n:,}"
-    print(f"[PASS] exact param count = {n:,}")
+    p30 = AdaLNResMLPPrior(**PRIOR_30M_CFG)
+    n30 = sum(x.numel() for x in p30.parameters())
+    assert n30 == 30_858_752, f"Expected 30,858,752 params, got {n30:,}"
+    print(f"[PASS] exact param counts: 13M={n:,}, 30M={n30:,}")
+
+
+def test_cooldown_lr_and_optimize_ddp_fix() -> None:
+    assert abs(_cosine_lr(1, 10_000, 3e-4, 1e-5) - 3e-4) < 1e-7
+    assert abs(_cosine_lr(5_000, 10_000, 3e-4, 1e-5) - 1.55e-4) < 1e-6
+    assert abs(_cosine_lr(10_000, 10_000, 3e-4, 1e-5) - 1e-5) < 1e-9
+    src_1s = (HERE / "train_1stage_online.py").read_text()
+    assert "torch._dynamo.config.optimize_ddp = False" in src_1s, "Missing optimize_ddp=False in train_1stage_online.py!"
+    src_23 = (HERE.parent / "2026-12-23_nolsem_sc_100k" / "train_fast_sc.py").read_text()
+    assert "torch._dynamo.config.optimize_ddp = False" in src_23, "Missing optimize_ddp=False in train_fast_sc.py!"
+    print("[PASS] cooldown cosine LR & optimize_ddp=False fix verified in both DDP trainers")
 
 
 def test_zero_gradient_leak() -> None:
@@ -256,6 +271,34 @@ def test_sharding_bounds_and_xl_dag() -> None:
             for j in jxl8:
                 for d in j.get("deps", []):
                     assert d in jxl8_ids, f"Missing O1XL(8) dep {d} for {j['id']}"
+
+            # CoPrior-B/2 400K DAG (50K/100K/200K/400K)
+            cp_ck = w / "coprior_30m_b_400k" / "checkpoints"
+            cp_ck.mkdir(parents=True, exist_ok=True)
+            for nm_ck in ("0050000.pt", "0100000.pt", "0200000.pt", "0400000.pt"):
+                (cp_ck / nm_ck).touch()
+
+            os.environ["EVAL_SHARDS"] = "1"
+            jcp1 = jobs_20261225.build_jobs("COPRIOR_B400K")
+            assert len(jcp1) == 20, f"Expected 20 COPRIOR_B400K jobs (EVAL_SHARDS=1), got {len(jcp1)}"
+            jcp1_ids = {j["id"] for j in jcp1}
+            assert len(jcp1_ids) == 20
+            for j in jcp1:
+                for d in j.get("deps", []):
+                    assert d in jcp1_ids, f"Missing COPRIOR_B400K(1) dep {d} for {j['id']}"
+
+            os.environ["EVAL_SHARDS"] = "4"
+            jcp4 = jobs_20261225.build_jobs("COPRIOR_B400K")
+            assert len(jcp4) == 72, f"Expected 72 COPRIOR_B400K jobs (EVAL_SHARDS=4), got {len(jcp4)}"
+            jcp4_ids = {j["id"] for j in jcp4}
+            assert len(jcp4_ids) == 72
+            cp_merges = [j for j in jcp4 if j.get("merge_shards") == 4]
+            assert len(cp_merges) == 13, f"Expected 13 merge jobs, got {len(cp_merges)}"
+            for mj in cp_merges:
+                assert len(mj["deps"]) == 4
+            for j in jcp4:
+                for d in j.get("deps", []):
+                    assert d in jcp4_ids, f"Missing COPRIOR_B400K(4) dep {d} for {j['id']}"
     finally:
         if old_es is None:
             os.environ.pop("EVAL_SHARDS", None)
@@ -268,11 +311,18 @@ def test_sharding_bounds_and_xl_dag() -> None:
             cell = j["id"].rsplit("_", 1)[0]
             by_cell.setdefault(cell, set()).add(j.get("work_id", j["id"]))
     assert len(by_cell) == 5 and all(len(v) == 1 for v in by_cell.values()), f"Shard/merge work dirs differ: {by_cell}"
-    print("[PASS] sharding bounds & O1B (26) / O1XL (7@1, 47@8) DAG validated")
+    by_cell_cp: dict[str, set[str]] = {}
+    for j in jcp4:
+        if j["kind"] == "fid":
+            cell = j["id"].rsplit("_", 1)[0]
+            by_cell_cp.setdefault(cell, set()).add(j.get("work_id", j["id"]))
+    assert len(by_cell_cp) == 13 and all(len(v) == 1 for v in by_cell_cp.values()), f"CoPrior shard/merge work dirs differ: {by_cell_cp}"
+    print("[PASS] sharding bounds & O1B (26) / O1XL (7@1, 47@8) / COPRIOR_B400K (20@1, 72@4) DAG validated")
 
 
 if __name__ == "__main__":
     test_exact_param_count()
+    test_cooldown_lr_and_optimize_ddp_fix()
     test_zero_gradient_leak()
     test_1stage_warmup_and_postwarmup()
     test_sampling_cfg_val_loss_and_ckpt()

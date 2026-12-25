@@ -10,7 +10,11 @@ from pathlib import Path
 
 WORK = Path(os.environ.get("WORK", "/tmp/work_20261225"))
 OUT = Path(os.environ.get("OUT", "/tmp/out_20261225"))
-RUNS = [("online_13m_b", "SiT-B/2 (13.53M Online Prior)"), ("online_13m_xl", "SiT-XL/2 (13.53M Online Prior)")]
+RUNS = [
+    ("online_13m_b", "SiT-B/2 (13.53M Online Prior)"),
+    ("online_13m_xl", "SiT-XL/2 (13.53M Online Prior)"),
+    ("coprior_30m_b_400k", "CoPrior-B/2 (30.86M Online Prior + 10K Cooldown, 400K)"),
+]
 
 
 def _fmt_csv(csv_p: Path, title: str) -> list[str]:
@@ -65,7 +69,7 @@ def main() -> None:
                     f"{d['mEf']:.4f} | {d['mu_effective_rank']:.1f} | {d['cos_to_frozen_mean']:.3f} | {d['in500_wc_var_frac']:.3f} |"
                 )
             lines.append("")
-        for ktag in ("50k", "100k"):
+        for ktag in ("50k", "100k", "200k", "400k"):
             aud_p = ev / f"prior_dist_audit_{ktag}.json"
             if aud_p.is_file():
                 a = json.loads(aud_p.read_text())
