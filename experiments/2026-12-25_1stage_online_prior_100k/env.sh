@@ -29,6 +29,13 @@ if [[ "${ENABLE_WANDB:-0}" != "1" ]]; then
 fi
 unset HF_TOKEN DATA_HF_TOKEN
 
+# RTX 50xx needs the cu128 build of PyTorch, and its FID must be scored with PyTorch (TensorFlow cannot launch kernels).
+_gpu_names="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || true)"  # no `| grep -q`: SIGPIPE + pipefail
+if [[ "$_gpu_names" =~ RTX\ (PRO\ )?[56]0[0-9]0 ]]; then
+  export TORCH_CUDA="${TORCH_CUDA:-cu128}" ADM_BACKEND="${ADM_BACKEND:-torch}"
+fi
+export TORCH_CUDA="${TORCH_CUDA:-cu126}" ADM_BACKEND="${ADM_BACKEND:-tf}"
+
 export PYTHONUNBUFFERED=1
 export TF_CPP_MIN_LOG_LEVEL=2
 export TOKENIZERS_PARALLELISM=false

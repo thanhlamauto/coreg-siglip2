@@ -295,6 +295,7 @@ def main() -> None:
                 name=(args.wandb_run_name or args.run_name),
                 id=(args.wandb_id or None),
                 resume="allow",
+                allow_val_change=True,  # stop_step differs between milestone segments
                 config=cfg_save,
             )
             log(f"[wandb] initialized project={args.wandb_project} name={args.wandb_run_name or args.run_name} id={getattr(wb_run, 'id', None)}", is_main)
@@ -582,6 +583,7 @@ def main() -> None:
         cg = sample_prior_euler(ema_prior, y_sample, n_steps=50, cfg_scale=1.0, seed=3_234_567, batch_size=1000, device=dev)
         rec: dict[str, Any] = {
             "step": st,
+            "prior_cooldown_done": prior_cooldown_done,
             "val_vloss_img": vl_ema["img"],
             "val_vloss_img_null": vl_ema["img_null"],
             "oracle_utility_img": vl_ema["oracle_utility"],
@@ -915,6 +917,9 @@ def main() -> None:
         t_cd_log = time.time()
         cd_since_log = 0
         cd_loss_acc = torch.zeros((), device=dev, dtype=torch.float32)
+        cd_csv = run_dir / "cooldown_log.csv"
+        if is_main and not cd_csv.exists():
+            cd_csv.write_text("cooldown_step,loss_prior,lr_prior,grad_norm_prior,steps_per_sec\n")
 
         for cd_idx in range(prior_cooldown_done, target_cooldown_steps):
             try:
@@ -966,6 +971,8 @@ def main() -> None:
                 if is_main:
                     if state_dir:
                         (state_dir / f"{args.run_name}.alive").touch()
+                    with open(cd_csv, "a") as f:
+                        f.write(f"{prior_cooldown_done},{lp_val:.5f},{lr_now:.3e},{gn_p_cd:.4f},{sps_cd:.3f}\n")
                     _wandb_log(
                         wb_run,
                         {

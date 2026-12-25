@@ -63,7 +63,7 @@ def main() -> None:
             for ln in diag_p.read_text().splitlines():
                 d = json.loads(ln)
                 lines.append(
-                    f"| {d['step']} | {d['val_vloss_img']['mean']:.4f} | {d['val_vloss_img_null']['mean']:.4f} | "
+                    f"| {d['step']}{'+cd' + str(d['prior_cooldown_done']) if d.get('prior_cooldown_done') else ''} | {d['val_vloss_img']['mean']:.4f} | {d['val_vloss_img_null']['mean']:.4f} | "
                     f"{d['oracle_utility_img']['mean']:+.4f} | {d.get('val_loss_prior', '-')} | "
                     f"{d.get('prior_gen_rms', '-')} | {d.get('prior_gen_erank_pr', '-')} | "
                     f"{d['mEf']:.4f} | {d['mu_effective_rank']:.1f} | {d['cos_to_frozen_mean']:.3f} | {d['in500_wc_var_frac']:.3f} |"

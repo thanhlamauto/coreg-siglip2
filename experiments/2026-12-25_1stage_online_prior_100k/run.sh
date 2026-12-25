@@ -21,7 +21,8 @@ if [[ "${1:-}" == setup ]]; then
   command -v "$PY311" >/dev/null || die "Python 3.11 not found; set PY311=/path/to/python3.11"
   if [[ ! -f "$ROOT/venv/.ok" ]]; then
     rm -rf "$ROOT/venv"; "$PY311" -m venv "$ROOT/venv"
-    "$ROOT/venv/bin/python" -m pip install -q --no-index --find-links "$ROOT/wheels/train" -r <(grep -v '^--' requirements-train.txt)
+    tr=train; [[ "$TORCH_CUDA" == cu128 ]] && tr=train_cu128
+    "$ROOT/venv/bin/python" -m pip install -q --no-index --find-links "$ROOT/wheels/$tr" -r <(grep -v '^--' "requirements-${tr//_/-}.txt")
     touch "$ROOT/venv/.ok"
   fi
   if [[ ! -f "$ROOT/venv_adm/.ok" ]]; then
@@ -62,9 +63,22 @@ TRAIN_GPUS=$(IFS=,; echo "${GPUS[*]:0:NT}")
 if [[ "$WHAT" == test ]]; then  # never share .done files, 64-sample priors or CSV rows with the real run
   export WORK="$WORK/_test" OUT="$OUT/_test"
   rm -rf "$WORK/$NAME" "$OUT"
+  export WANDB_RUN_NAME="${WANDB_RUN_NAME:-$NAME}_test" WANDB_ID=""  # exercise W&B without touching the real run
   mkdir -p "$OUT/logs" "$OUT/train_state" "$OUT/jobs" "$WORK"
 fi
 LOG="$OUT/logs/${EXP}"
+if [[ "${ENABLE_WANDB:-0}" == 1 && "$WHAT" != eval ]]; then  # the trainer only warns, so a 400K run could finish with no log
+  [[ -n "${WANDB_PROJECT:-}" ]] || die "ENABLE_WANDB=1 needs WANDB_PROJECT"
+  "$PYBIN" -c 'import sys, wandb; sys.exit(0 if wandb.api.api_key else "no W&B key: set WANDB_API_KEY or run wandb login")' || die "W&B is not usable"
+fi
+[[ "$ADM_BACKEND" == torch && ! -s "$ADM_DIR/inception-2015-12-05.pt" ]] && die "Missing $ADM_DIR/inception-2015-12-05.pt: run fetch_assets.py \$ROOT --only adm"
+"$PYBIN" - <<'PY' || die "PyTorch cannot run on every visible GPU (RTX 50xx needs TORCH_CUDA=cu128)"
+import torch
+assert torch.cuda.device_count() > 0
+for i in range(torch.cuda.device_count()):
+    assert torch.isfinite((torch.ones(8, 8, device=f"cuda:{i}") @ torch.ones(8, 8, device=f"cuda:{i}")).sum())
+print("torch", torch.__version__, "on", torch.cuda.device_count(), "GPU(s) OK")
+PY
 
 PRIOR_ARGS=()
 if [[ "$EXP" == "coprior_30m_b_400k" ]]; then
@@ -87,7 +101,10 @@ prepare_caches() {
   CUDA_VISIBLE_DEVICES="${GPUS[0]}" "$PYBIN" prepare_caches.py "$EVAL_DIR" --data-dir "$DATA_DIR" > "$LOG.cache.log" 2>&1 || die "prepare_caches failed; see $LOG.cache.log"
 }
 
+# usage: run_train [STOP_STEP COOLDOWN_STEPS]   (both default to the full run)
 run_train() {
+  local stop="${1:-$STOP_S1}" cd_args=()
+  [[ -n "${2:-}" ]] && cd_args=(--prior-cooldown-steps "$2")  # argparse keeps the last value
   local rdir="$WORK/$NAME"
   local init_arg=()
   [[ -n "${INIT_FROM:-}" ]] && init_arg=(--init-from "$INIT_FROM")
@@ -103,12 +120,12 @@ run_train() {
     CUDA_VISIBLE_DEVICES="$TRAIN_GPUS" "$PYBIN" -m torch.distributed.run --standalone --nproc_per_node="$NT" \
       train_1stage_online.py --arch "$ARCH" --run-name "$NAME" --run-dir "$rdir" \
       --data-dir "$DATA_DIR" --eval-dir "$EVAL_DIR" --repa-dir "$REPA_DIR" --state-dir "$OUT/train_state" \
-      --stop-step "$STOP_S1" --save-steps "$SAVE_STEPS" "${PRIOR_ARGS[@]}" "${init_arg[@]}" "${wandb_args[@]}" $EXTRA_FLAG
+      --stop-step "$stop" --save-steps "$SAVE_STEPS" "${PRIOR_ARGS[@]}" "${cd_args[@]}" "${init_arg[@]}" "${wandb_args[@]}" $EXTRA_FLAG
   else
     CUDA_VISIBLE_DEVICES="$TRAIN_GPUS" "$PYBIN" \
       train_1stage_online.py --arch "$ARCH" --run-name "$NAME" --run-dir "$rdir" \
       --data-dir "$DATA_DIR" --eval-dir "$EVAL_DIR" --repa-dir "$REPA_DIR" --state-dir "$OUT/train_state" \
-      --stop-step "$STOP_S1" --save-steps "$SAVE_STEPS" "${PRIOR_ARGS[@]}" "${init_arg[@]}" "${wandb_args[@]}" $EXTRA_FLAG
+      --stop-step "$stop" --save-steps "$SAVE_STEPS" "${PRIOR_ARGS[@]}" "${cd_args[@]}" "${init_arg[@]}" "${wandb_args[@]}" $EXTRA_FLAG
   fi
 }
 
@@ -131,6 +148,17 @@ prepare_caches
 if [[ "$WHAT" == eval ]]; then
   run_eval_workers
   exit $?
+fi
+# CoPrior 400K: stop at each milestone, score it, resume from latest.pt. Same evals as at the end, but a bad run shows early.
+# `touch $OUT/STOP` ends the campaign after the milestone in progress; rerunning the same command (without STOP) continues it.
+if [[ "$EXP" == coprior_30m_b_400k && "$WHAT" == all && "${MILESTONE_EVAL:-1}" == 1 ]]; then
+  for st in 50000 100000 200000; do
+    ck="$WORK/$NAME/checkpoints/$(printf %07d "$st").pt"
+    if [[ ! -s "$ck" ]]; then run_train "$st" 0 || die "1-stage training failed before step $st"; fi
+    run_eval_workers || echo "WARNING: eval at step $st had failures (retried at the next milestone); training goes on" >&2
+    echo "[$EXP] MILESTONE $st evaluated"
+    [[ -e "$OUT/STOP" ]] && { echo "[$EXP] $OUT/STOP found: stopping after step $st"; exit 0; }
+  done
 fi
 run_train || die "1-stage training failed"
 if [[ "$WHAT" == train ]]; then

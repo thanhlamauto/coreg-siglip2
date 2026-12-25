@@ -20,3 +20,10 @@ ROOT=/path/to/data bash run.sh coprior_30m_b_400k all   # CoPrior-B/2 0->400K + 
 ```
 
 > **Note:** Both `train_1stage_online.py` and `../2026-12-23_nolsem_sc_100k/train_fast_sc.py` now set `torch._dynamo.config.optimize_ddp = False` before `torch.compile(DDP(...))` to prevent the 41.5% gradient corruption bug. Optional rank-0 W&B logging is enabled via `ENABLE_WANDB=1 WANDB_PROJECT=...`.
+
+### CoPrior-B/2 400K on 4x RTX 5090
+- RTX 50xx is detected automatically (`TORCH_CUDA=cu128`, `ADM_BACKEND=torch`): `requirements-train-cu128.txt` and the PyTorch FID scorer `adm_torch.py`. Run `fetch_assets.py` on the GPU machine, or set `TORCH_CUDA=cu128` for it.
+- `all` stops at 50K, 100K and 200K, scores that checkpoint, then resumes. `touch $OUT/STOP` ends the run after the current milestone; delete the file and rerun the same command to continue. `MILESTONE_EVAL=0` evaluates everything at the end.
+- With `ENABLE_WANDB=1`, `run.sh` refuses to start when `wandb` or its key is missing.
+- `hf_sidecar.py` uploads milestones, logs and FID tables outside the DDP loop; `touch $OUT/SIDECAR_FINISH` makes it verify sizes and exit.
+- NVIDIA driver 615 may hang NCCL 2.26 bundled with torch 2.7.1; use `LD_PRELOAD=/lib/x86_64-linux-gnu/libnccl.so.2` with a newer system NCCL.

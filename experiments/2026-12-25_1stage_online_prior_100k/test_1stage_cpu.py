@@ -320,9 +320,36 @@ def test_sharding_bounds_and_xl_dag() -> None:
     print("[PASS] sharding bounds & O1B (26) / O1XL (7@1, 47@8) / COPRIOR_B400K (20@1, 72@4) DAG validated")
 
 
+def test_torch_scorer_command() -> None:
+    import subprocess
+    import eval_unified as ev
+    seen: dict = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = cmd
+        out = "Inception Score: 1.0\nFID: 2.0\nsFID: 3.0\nPrecision: 0.4\nRecall: 0.5\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    old_run, old_b = ev.subprocess.run, os.environ.get("ADM_BACKEND")
+    try:
+        ev.subprocess.run = fake_run
+        for b, script in (("torch", "adm_torch.py"), ("tf", "adm_cached.py")):
+            os.environ["ADM_BACKEND"] = b
+            r = ev._run_adm("adm_py", "gd", "adm", "cache", Path("s.npz"))
+            assert Path(seen["cmd"][1]).name == script and Path(seen["cmd"][1]).is_file(), seen["cmd"]
+            assert r["fid"] == 2.0 and r["sfid"] == 3.0 and r["recall"] == 0.5, r
+    finally:
+        ev.subprocess.run = old_run
+        os.environ.pop("ADM_BACKEND", None)
+        if old_b is not None:
+            os.environ["ADM_BACKEND"] = old_b
+    print("[PASS] FID scorer selection (torch / tf) OK")
+
+
 if __name__ == "__main__":
     test_exact_param_count()
     test_cooldown_lr_and_optimize_ddp_fix()
+    test_torch_scorer_command()
     test_zero_gradient_leak()
     test_1stage_warmup_and_postwarmup()
     test_sampling_cfg_val_loss_and_ckpt()

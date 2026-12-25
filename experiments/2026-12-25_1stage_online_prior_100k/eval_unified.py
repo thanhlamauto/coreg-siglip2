@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -116,6 +117,10 @@ def _run_adm(adm_python: str, gd_dir: str, adm_dir: str, cache_dir: str, samples
     if env.get("ADM_LD_LIBRARY_PATH"):
         env["LD_LIBRARY_PATH"] = env["ADM_LD_LIBRARY_PATH"]
     cmd = [adm_python, str(HERE / "adm_cached.py"), ev_py, ref, str(samples_npz), cache_dir]
+    if env.get("ADM_BACKEND") == "torch":  # same Inception graph in PyTorch; TensorFlow cannot use an RTX 50xx
+        env = dict(os.environ)
+        cmd = [sys.executable, str(HERE / "adm_torch.py"), "--model", str(Path(adm_dir).resolve() / "inception-2015-12-05.pt"),
+               "--ref", ref, "--samples", str(samples_npz), "--ref-cache", str(Path(cache_dir) / "ref_pool_torch.npy"), "--adm-print"]
     p = subprocess.run(cmd, cwd=adm_dir, capture_output=True, text=True, env=env)
     out = p.stdout + "\n" + p.stderr
     cuda_markers = ("CUDA_ERROR", "Failed to launch", "CUDNN", "cublas")

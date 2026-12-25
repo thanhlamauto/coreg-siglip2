@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -43,10 +44,22 @@ P17V2_CKPT = ("LamTNguyen/m2-cont-probe-100k-150k", "runs/p17v2_2stage_nolsem_sc
 P17V2_DST_NAME = "p17v2_stage1_0050000.pt"
 
 
+def _torch_cuda() -> str:
+    """cu128 on RTX 50xx (or TORCH_CUDA=cu128), else cu126. Keep in step with env.sh."""
+    if os.environ.get("TORCH_CUDA"):
+        return os.environ["TORCH_CUDA"]
+    try:
+        names = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        names = ""
+    return "cu128" if re.search(r"RTX (PRO )?[56]0[0-9]0", names) else "cu126"
+
+
 def wheels(root: Path) -> None:
     tags = [f"manylinux_2_{i}_x86_64" for i in range(28, 4, -1)] + ["manylinux2014_x86_64", "manylinux2010_x86_64", "manylinux1_x86_64", "any"]
+    train = "train_cu128" if _torch_cuda() == "cu128" else "train"
     plat = [x for p in tags for x in ("--platform", p)]
-    for name, req in (("train", HERE / "requirements-train.txt"), ("adm", HERE / "requirements-adm.txt")):
+    for name, req in ((train, HERE / f"requirements-{train.replace('_', '-')}.txt"), ("adm", HERE / "requirements-adm.txt")):
         d = root / "wheels" / name
         d.mkdir(parents=True, exist_ok=True)
         if len(list(d.glob("*.whl"))) >= 10:
@@ -100,6 +113,7 @@ def adm(root: Path) -> None:
     for name, url, size in (
         ("VIRTUAL_imagenet256_labeled.npz", f"{base}/imagenet/256/VIRTUAL_imagenet256_labeled.npz", 1_000_000_000),
         ("classify_image_graph_def.pb", f"{base}/classify_image_graph_def.pb", 90_000_000),
+        ("inception-2015-12-05.pt", "https://nvlabs-fi-cdn.nvidia.com/stylegan2-ada-pytorch/pretrained/metrics/inception-2015-12-05.pt", 90_000_000),
     ):
         f = d / name
         if not (f.is_file() and f.stat().st_size >= size):
