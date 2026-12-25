@@ -33,6 +33,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch._dynamo
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
@@ -62,6 +63,9 @@ from online_prior import (
     prior_fm_loss,
     sample_prior_euler,
 )
+
+# torch 2.7.1: compiling a DDP-wrapped SiT with DDPOptimizer on returns wrong gradients (2-4x norm, loss spikes).
+torch._dynamo.config.optimize_ddp = False
 
 DENSE_DIAG_STEPS = {0, 5_000, 10_000, 15_000, 20_000, 25_000, 30_000, 40_000, 50_000, 60_000, 70_000, 80_000, 90_000, 100_000}
 
