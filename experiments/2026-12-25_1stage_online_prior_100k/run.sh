@@ -98,10 +98,10 @@ elif [[ "$EXP" == "revo_30m_b_200k" ]]; then
   if [[ "$WHAT" == test ]]; then
     export COREG_TEST=1
     STOP_S1=20; SAVE_STEPS="20"; EXTRA_FLAG="--smoke --warmup-steps 10"  # crosses warmup=10 & dino_freeze=15
-    PRIOR_ARGS=(--prior-hidden 1024 --prior-cond 256 --prior-mlp 768 --prior-depth 12 --dino-freeze-step 15 --p-drop-c 0.0 --prior-cooldown-steps 5)
+    PRIOR_ARGS=(--prior-hidden 1024 --prior-cond 256 --prior-mlp 768 --prior-depth 12 --dino-freeze-step 15 --p-drop-c 0.0 --prior-cooldown-steps 0)
   else
     STOP_S1=200000; SAVE_STEPS="50000,100000,200000"; EXTRA_FLAG=""
-    PRIOR_ARGS=(--prior-hidden 1024 --prior-cond 256 --prior-mlp 768 --prior-depth 12 --dino-freeze-step 50000 --p-drop-c 0.0 --prior-cooldown-steps 5000 --diag-every 10000)
+    PRIOR_ARGS=(--prior-hidden 1024 --prior-cond 256 --prior-mlp 768 --prior-depth 12 --dino-freeze-step 50000 --p-drop-c 0.0 --prior-cooldown-steps 0 --diag-every 10000)
   fi
 elif [[ "$EXP" == "revo_30m_xl_400k" ]]; then
   if [[ "$WHAT" == test ]]; then
@@ -137,7 +137,7 @@ run_train() {
   [[ -n "${WANDB_ID:-}" ]]       && wandb_args+=(--wandb-id "$WANDB_ID")
   local plabel="13.53M prior, p_drop_c=0.0"
   [[ "$EXP" == "coprior_30m_b_400k" ]] && plabel="30.86M prior + 10K cooldown, p_drop_c=0.0"
-  [[ "$EXP" == "revo_30m_b_200k" ]]    && plabel="REVO 30.86M prior, freeze DINO@50K, p_drop_c=0.0, 5K cooldown"
+  [[ "$EXP" == "revo_30m_b_200k" ]]    && plabel="REVO 30.86M prior, freeze DINO@50K, p_drop_c=0.0, no cooldown"
   [[ "$EXP" == "revo_30m_xl_400k" ]]   && plabel="REVO 30.86M prior, freeze DINO@50K, p_drop_c=0.0, 10K cooldown"
   echo "[$EXP] 1-Stage Online Prior (arch=$ARCH, $plabel, k=4) on GPUs $TRAIN_GPUS -> $rdir"
   if (( NT > 1 )); then
