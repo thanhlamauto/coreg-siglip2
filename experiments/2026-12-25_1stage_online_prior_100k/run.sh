@@ -7,6 +7,8 @@
 #   ROOT=/path/to/data bash run.sh online_13m_b [all|train|eval|test]
 #   ROOT=/path/to/data bash run.sh online_13m_xl [all|train|eval|test]
 #   ROOT=/path/to/data bash run.sh coprior_30m_b_400k [all|train|eval|test]
+#   ROOT=/path/to/data bash run.sh revo_30m_b_200k [all|train|eval|test]
+#   ROOT=/path/to/data bash run.sh revo_30m_xl_400k [all|train|eval|test]
 #   ROOT=/path/to/data bash run.sh status | report
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -48,6 +50,8 @@ case "$EXP" in
   online_13m_b)       KEY=O1B           NAME=online_13m_b       ARCH=B  ;;
   online_13m_xl)      KEY=O1XL          NAME=online_13m_xl      ARCH=XL ;;
   coprior_30m_b_400k) KEY=COPRIOR_B400K NAME=coprior_30m_b_400k ARCH=B  ;;
+  revo_30m_b_200k)    KEY=REVO_B200K    NAME=revo_30m_b_200k    ARCH=B  ;;
+  revo_30m_xl_400k)   KEY=REVO_XL400K   NAME=revo_30m_xl_400k   ARCH=XL ;;
   *) usage ;;
 esac
 
@@ -90,6 +94,24 @@ if [[ "$EXP" == "coprior_30m_b_400k" ]]; then
     STOP_S1=400000; SAVE_STEPS="50000,100000,200000,400000"; EXTRA_FLAG=""
     PRIOR_ARGS=(--prior-hidden 1024 --prior-cond 256 --prior-mlp 768 --prior-depth 12 --prior-cooldown-steps 10000 --diag-every 10000)
   fi
+elif [[ "$EXP" == "revo_30m_b_200k" ]]; then
+  if [[ "$WHAT" == test ]]; then
+    export COREG_TEST=1
+    STOP_S1=20; SAVE_STEPS="20"; EXTRA_FLAG="--smoke --warmup-steps 10"  # crosses warmup=10 & dino_freeze=15
+    PRIOR_ARGS=(--prior-hidden 1024 --prior-cond 256 --prior-mlp 768 --prior-depth 12 --dino-freeze-step 15 --p-drop-c 0.10 --prior-cooldown-steps 5)
+  else
+    STOP_S1=200000; SAVE_STEPS="50000,100000,200000"; EXTRA_FLAG=""
+    PRIOR_ARGS=(--prior-hidden 1024 --prior-cond 256 --prior-mlp 768 --prior-depth 12 --dino-freeze-step 50000 --p-drop-c 0.10 --prior-cooldown-steps 5000 --diag-every 10000)
+  fi
+elif [[ "$EXP" == "revo_30m_xl_400k" ]]; then
+  if [[ "$WHAT" == test ]]; then
+    export COREG_TEST=1
+    STOP_S1=20; SAVE_STEPS="20"; EXTRA_FLAG="--smoke --warmup-steps 10"  # crosses warmup=10 & dino_freeze=15
+    PRIOR_ARGS=(--prior-hidden 1024 --prior-cond 256 --prior-mlp 768 --prior-depth 12 --dino-freeze-step 15 --p-drop-c 0.10 --prior-cooldown-steps 5)
+  else
+    STOP_S1=400000; SAVE_STEPS="50000,100000,200000,400000"; EXTRA_FLAG=""
+    PRIOR_ARGS=(--prior-hidden 1024 --prior-cond 256 --prior-mlp 768 --prior-depth 12 --dino-freeze-step 50000 --p-drop-c 0.10 --prior-cooldown-steps 10000 --diag-every 10000)
+  fi
 elif [[ "$WHAT" == test ]]; then
   export COREG_TEST=1
   STOP_S1=20; SAVE_STEPS="20"; EXTRA_FLAG="--smoke --warmup-steps 10"  # compiled, and crosses the end of warmup
@@ -113,9 +135,11 @@ run_train() {
   [[ -n "${WANDB_ENTITY:-}" ]]   && wandb_args+=(--wandb-entity "$WANDB_ENTITY")
   [[ -n "${WANDB_RUN_NAME:-}" ]] && wandb_args+=(--wandb-run-name "$WANDB_RUN_NAME")
   [[ -n "${WANDB_ID:-}" ]]       && wandb_args+=(--wandb-id "$WANDB_ID")
-  local plabel="13.53M prior"
-  [[ "$EXP" == "coprior_30m_b_400k" ]] && plabel="30.86M prior + 10K cooldown"
-  echo "[$EXP] 1-Stage Online Prior (arch=$ARCH, $plabel, p_drop_c=0.0, k=4) on GPUs $TRAIN_GPUS -> $rdir"
+  local plabel="13.53M prior, p_drop_c=0.0"
+  [[ "$EXP" == "coprior_30m_b_400k" ]] && plabel="30.86M prior + 10K cooldown, p_drop_c=0.0"
+  [[ "$EXP" == "revo_30m_b_200k" ]]    && plabel="REVO 30.86M prior, freeze DINO@50K, p_drop_c=0.10, 5K cooldown"
+  [[ "$EXP" == "revo_30m_xl_400k" ]]   && plabel="REVO 30.86M prior, freeze DINO@50K, p_drop_c=0.10, 10K cooldown"
+  echo "[$EXP] 1-Stage Online Prior (arch=$ARCH, $plabel, k=4) on GPUs $TRAIN_GPUS -> $rdir"
   if (( NT > 1 )); then
     CUDA_VISIBLE_DEVICES="$TRAIN_GPUS" "$PYBIN" -m torch.distributed.run --standalone --nproc_per_node="$NT" \
       train_1stage_online.py --arch "$ARCH" --run-name "$NAME" --run-dir "$rdir" \
@@ -149,10 +173,16 @@ if [[ "$WHAT" == eval ]]; then
   run_eval_workers
   exit $?
 fi
-# CoPrior 400K: stop at each milestone, score it, resume from latest.pt. Same evals as at the end, but a bad run shows early.
+# Stop at each milestone, score it, resume from latest.pt. Same evals as at the end, but a bad run shows early.
 # `touch $OUT/STOP` ends the campaign after the milestone in progress; rerunning the same command (without STOP) continues it.
-if [[ "$EXP" == coprior_30m_b_400k && "$WHAT" == all && "${MILESTONE_EVAL:-1}" == 1 ]]; then
-  for st in 50000 100000 200000; do
+if [[ "$WHAT" == all && "${MILESTONE_EVAL:-1}" == 1 ]]; then
+  MILESTONES=()
+  case "$EXP" in
+    coprior_30m_b_400k) MILESTONES=(50000 100000 200000) ;;
+    revo_30m_b_200k)    MILESTONES=(100000) ;;
+    revo_30m_xl_400k)   MILESTONES=(100000 200000) ;;
+  esac
+  for st in "${MILESTONES[@]}"; do
     ck="$WORK/$NAME/checkpoints/$(printf %07d "$st").pt"
     if [[ ! -s "$ck" ]]; then run_train "$st" 0 || die "1-stage training failed before step $st"; fi
     run_eval_workers || echo "WARNING: eval at step $st had failures (retried at the next milestone); training goes on" >&2

@@ -2,9 +2,11 @@
 """Multi-GPU file-locked evaluator for 2026-12-25 1-Stage Decoupled Co-Evolution (NO Stage 2 wait!).
 
 Supports runs:
-  O1B  -> online_13m_b  (SiT-B/2, 13.53M Online Detached Prior, Option 1)
-  O1XL -> online_13m_xl (SiT-XL/2, 13.53M Online Detached Prior, Option 1)
+  O1B           -> online_13m_b       (SiT-B/2, 13.53M Online Detached Prior, Option 1)
+  O1XL          -> online_13m_xl      (SiT-XL/2, 13.53M Online Detached Prior, Option 1)
   COPRIOR_B400K -> coprior_30m_b_400k (CoPrior-B/2, 30.86M Prior + 10K cooldown, 400K)
+  REVO_B200K    -> revo_30m_b_200k    (REVO-B/2, 30.86M Prior, freeze DINO@50K, p_drop_c=0.10, 200K)
+  REVO_XL400K   -> revo_30m_xl_400k   (REVO-XL/2, 30.86M Prior, freeze DINO@50K, p_drop_c=0.10, 400K)
 
 Evaluates checkpoints directly from the single-stage run:
   - O1B (SiT-B/2, 26 jobs/run):
@@ -52,6 +54,8 @@ RUN_MAP = {
     "O1B": ("online_13m_b", "B"),
     "O1XL": ("online_13m_xl", "XL"),
     "COPRIOR_B400K": ("coprior_30m_b_400k", "B"),
+    "REVO_B200K": ("revo_30m_b_200k", "B"),
+    "REVO_XL400K": ("revo_30m_xl_400k", "XL"),
 }
 
 
@@ -193,7 +197,8 @@ def build_jobs(run_key: str) -> list[dict[str, Any]]:
             )
         return jobs
 
-    if run_key == "COPRIOR_B400K":
+    if run_key in ("COPRIOR_B400K", "REVO_XL400K"):
+        tag_pfx = "coprior" if run_key == "COPRIOR_B400K" else "revo"
         if TEST_MODE:
             ck = rdir / "checkpoints" / "0000020.pt"
             if not ck.is_file():
@@ -203,16 +208,16 @@ def build_jobs(run_key: str) -> list[dict[str, Any]]:
             c0_w1 = str(pdir / "c0_gen_50k_w1.pt")
             c0_w2 = str(pdir / "c0_gen_50k_w2.pt")
             test_shards = min(eval_shards, 2) if eval_shards > 1 else 2
-            jobs.append({"id": "COPRIOR_B400K_test_exp_w1", "kind": "export_c0", "ckpt": str(ck), "out": c0_w1, "n": n_50k, "w": 1.0, "audit_real": "", "audit_out": "", "deps": []})
-            jobs.append({"id": "COPRIOR_B400K_test_exp_w2", "kind": "export_c0", "ckpt": str(ck), "out": c0_w2, "n": n_50k, "w": 2.0, "audit_real": "", "audit_out": "", "deps": []})
+            jobs.append({"id": f"{run_key}_test_exp_w1", "kind": "export_c0", "ckpt": str(ck), "out": c0_w1, "n": n_50k, "w": 1.0, "audit_real": "", "audit_out": "", "deps": []})
+            jobs.append({"id": f"{run_key}_test_exp_w2", "kind": "export_c0", "ckpt": str(ck), "out": c0_w2, "n": n_50k, "w": 2.0, "audit_real": "", "audit_out": "", "deps": []})
             _append_fid_job_or_sharded(
                 jobs,
-                {"id": "COPRIOR_B400K_test_e2_a8_50k", "kind": "fid", "ckpt": str(ck), "tag": "coprior_w1_test", "configs": "euler:2", "n": n_50k, "alpha": 8.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": 16, "compile_eval": True, "deps": ["COPRIOR_B400K_test_exp_w1"]},
+                {"id": f"{run_key}_test_e2_a8_50k", "kind": "fid", "ckpt": str(ck), "tag": f"{tag_pfx}_w1_test", "configs": "euler:2", "n": n_50k, "alpha": 8.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": 16, "compile_eval": True, "deps": [f"{run_key}_test_exp_w1"]},
                 test_shards,
             )
             return jobs
 
-        # Intermediate milestones: CoPrior (alpha=1, w=1, SDE-250) FID-50K only
+        # Intermediate milestones: (alpha=1, w=1, SDE-250) FID-50K only
         for step, ck_name, ktag in (
             (50_000, "0050000.pt", "50k"),
             (100_000, "0100000.pt", "100k"),
@@ -224,20 +229,20 @@ def build_jobs(run_key: str) -> list[dict[str, Any]]:
             pdir = ev_dir / f"prior_{ktag}"
             csv_p = ev_dir / f"fid_{ktag}.csv"
             c0_w1 = str(pdir / "c0_gen_50k_w1.pt")
-            exp_id = f"COPRIOR_B400K_{ktag}_exp50k_w1"
+            exp_id = f"{run_key}_{ktag}_exp50k_w1"
             jobs.append({"id": exp_id, "kind": "export_c0", "ckpt": str(ck), "out": c0_w1, "n": n_50k, "w": 1.0, "audit_real": "", "audit_out": "", "deps": []})
             _append_fid_job_or_sharded(
                 jobs,
                 {
-                    "id": f"COPRIOR_B400K_{ktag}_sde250_a1_w1_50k", "kind": "fid", "ckpt": str(ck),
-                    "tag": f"coprior_w1_{ktag}", "configs": "sde:250", "n": n_50k, "alpha": 1.0,
+                    "id": f"{run_key}_{ktag}_sde250_a1_w1_50k", "kind": "fid", "ckpt": str(ck),
+                    "tag": f"{tag_pfx}_w1_{ktag}", "configs": "sde:250", "n": n_50k, "alpha": 1.0,
                     "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p),
                     "bs": bs, "compile_eval": True, "deps": [exp_id],
                 },
                 eval_shards,
             )
 
-        # Final 400K milestone: full Table 1 & Table 2 CoPrior FID-50K suite (4 exports + 10 cells)
+        # Final 400K milestone: full Table 1 & Table 2 FID-50K suite (4 exports + 10 cells)
         ck400 = rdir / "checkpoints" / "0400000.pt"
         if ck400.is_file():
             pdir = ev_dir / "prior_400k"
@@ -246,30 +251,100 @@ def build_jobs(run_key: str) -> list[dict[str, Any]]:
             dep_map: dict[str, list[str]] = {}
             for w, wt in ((1.0, "w1"), (1.5, "w1p5"), (2.0, "w2"), (3.0, "w3")):
                 c0_p = str(pdir / f"c0_gen_50k_{wt}.pt")
-                eid = f"COPRIOR_B400K_400k_exp50k_{wt}"
+                eid = f"{run_key}_400k_exp50k_{wt}"
                 c0_map[wt] = c0_p
                 dep_map[wt] = [eid]
                 jobs.append({"id": eid, "kind": "export_c0", "ckpt": str(ck400), "out": c0_p, "n": n_50k, "w": w, "audit_real": "", "audit_out": "", "deps": []})
             cells_400k = [
                 # Table 1A: Without guidance (SDE-250, w=1)
-                ("COPRIOR_B400K_400k_sde250_a1_w1_50k", "coprior_w1_400k", "sde:250", 1.0, "w1"),
-                ("COPRIOR_B400K_400k_sde250_a4_w1_50k", "coprior_w1_400k", "sde:250", 4.0, "w1"),
+                (f"{run_key}_400k_sde250_a1_w1_50k", f"{tag_pfx}_w1_400k", "sde:250", 1.0, "w1"),
+                (f"{run_key}_400k_sde250_a4_w1_50k", f"{tag_pfx}_w1_400k", "sde:250", 4.0, "w1"),
                 # Table 1B: With Prior-CFG (SDE-250, 1x SiT NFE)
-                ("COPRIOR_B400K_400k_sde250_a1_pcfg_w1p5_50k", "coprior_pcfg_w1p5_400k", "sde:250", 1.0, "w1p5"),
-                ("COPRIOR_B400K_400k_sde250_a1_pcfg_w2_50k", "coprior_pcfg_w2_400k", "sde:250", 1.0, "w2"),
-                ("COPRIOR_B400K_400k_sde250_a1_pcfg_w3_50k", "coprior_pcfg_w3_400k", "sde:250", 1.0, "w3"),
+                (f"{run_key}_400k_sde250_a1_pcfg_w1p5_50k", f"{tag_pfx}_pcfg_w1p5_400k", "sde:250", 1.0, "w1p5"),
+                (f"{run_key}_400k_sde250_a1_pcfg_w2_50k", f"{tag_pfx}_pcfg_w2_400k", "sde:250", 1.0, "w2"),
+                (f"{run_key}_400k_sde250_a1_pcfg_w3_50k", f"{tag_pfx}_pcfg_w3_400k", "sde:250", 1.0, "w3"),
                 # Table 2: Few-step (Euler-5/3/2, alpha=8)
-                ("COPRIOR_B400K_400k_e5_a8_w1_50k", "coprior_w1_400k", "euler:5", 8.0, "w1"),
-                ("COPRIOR_B400K_400k_e5_a8_pcfg_w2_50k", "coprior_pcfg_w2_400k", "euler:5", 8.0, "w2"),
-                ("COPRIOR_B400K_400k_e5_a8_pcfg_w3_50k", "coprior_pcfg_w3_400k", "euler:5", 8.0, "w3"),
-                ("COPRIOR_B400K_400k_e3_a8_pcfg_w2_50k", "coprior_pcfg_w2_400k", "euler:3", 8.0, "w2"),
-                ("COPRIOR_B400K_400k_e2_a8_pcfg_w2_50k", "coprior_pcfg_w2_400k", "euler:2", 8.0, "w2"),
+                (f"{run_key}_400k_e5_a8_w1_50k", f"{tag_pfx}_w1_400k", "euler:5", 8.0, "w1"),
+                (f"{run_key}_400k_e5_a8_pcfg_w2_50k", f"{tag_pfx}_pcfg_w2_400k", "euler:5", 8.0, "w2"),
+                (f"{run_key}_400k_e5_a8_pcfg_w3_50k", f"{tag_pfx}_pcfg_w3_400k", "euler:5", 8.0, "w3"),
+                (f"{run_key}_400k_e3_a8_pcfg_w2_50k", f"{tag_pfx}_pcfg_w2_400k", "euler:3", 8.0, "w2"),
+                (f"{run_key}_400k_e2_a8_pcfg_w2_50k", f"{tag_pfx}_pcfg_w2_400k", "euler:2", 8.0, "w2"),
             ]
             for jid, tag, cfgs, alpha, wt in cells_400k:
                 _append_fid_job_or_sharded(
                     jobs,
                     {
                         "id": jid, "kind": "fid", "ckpt": str(ck400), "tag": tag, "configs": cfgs,
+                        "n": n_50k, "alpha": alpha, "guidance": "none", "w": 1.0,
+                        "c0": c0_map[wt], "csv": str(csv_p), "bs": bs, "compile_eval": True, "deps": dep_map[wt],
+                    },
+                    eval_shards,
+                )
+        return jobs
+
+    if run_key == "REVO_B200K":
+        if TEST_MODE:
+            ck = rdir / "checkpoints" / "0000020.pt"
+            if not ck.is_file():
+                return jobs
+            pdir = ev_dir / "prior_200k"
+            csv_p = ev_dir / "fid_200k.csv"
+            c0_w1 = str(pdir / "c0_gen_50k_w1.pt")
+            c0_w2 = str(pdir / "c0_gen_50k_w2.pt")
+            test_shards = min(eval_shards, 2) if eval_shards > 1 else 2
+            jobs.append({"id": "REVO_B200K_test_exp_w1", "kind": "export_c0", "ckpt": str(ck), "out": c0_w1, "n": n_50k, "w": 1.0, "audit_real": "", "audit_out": "", "deps": []})
+            jobs.append({"id": "REVO_B200K_test_exp_w2", "kind": "export_c0", "ckpt": str(ck), "out": c0_w2, "n": n_50k, "w": 2.0, "audit_real": "", "audit_out": "", "deps": []})
+            _append_fid_job_or_sharded(
+                jobs,
+                {"id": "REVO_B200K_test_e2_a8_50k", "kind": "fid", "ckpt": str(ck), "tag": "revo_w1_test", "configs": "euler:2", "n": n_50k, "alpha": 8.0, "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p), "bs": 16, "compile_eval": True, "deps": ["REVO_B200K_test_exp_w1"]},
+                test_shards,
+            )
+            return jobs
+
+        for step, ck_name, ktag in ((50_000, "0050000.pt", "50k"), (100_000, "0100000.pt", "100k")):
+            ck = rdir / "checkpoints" / ck_name
+            if not ck.is_file():
+                continue
+            pdir = ev_dir / f"prior_{ktag}"
+            csv_p = ev_dir / f"fid_{ktag}.csv"
+            c0_w1 = str(pdir / "c0_gen_50k_w1.pt")
+            exp_id = f"REVO_B200K_{ktag}_exp50k_w1"
+            jobs.append({"id": exp_id, "kind": "export_c0", "ckpt": str(ck), "out": c0_w1, "n": n_50k, "w": 1.0, "audit_real": "", "audit_out": "", "deps": []})
+            _append_fid_job_or_sharded(
+                jobs,
+                {
+                    "id": f"REVO_B200K_{ktag}_sde250_a1_w1_50k", "kind": "fid", "ckpt": str(ck),
+                    "tag": f"revo_w1_{ktag}", "configs": "sde:250", "n": n_50k, "alpha": 1.0,
+                    "guidance": "none", "w": 1.0, "c0": c0_w1, "csv": str(csv_p),
+                    "bs": bs, "compile_eval": True, "deps": [exp_id],
+                },
+                eval_shards,
+            )
+
+        ck200 = rdir / "checkpoints" / "0200000.pt"
+        if ck200.is_file():
+            pdir = ev_dir / "prior_200k"
+            csv_p = ev_dir / "fid_200k.csv"
+            c0_map: dict[str, str] = {}
+            dep_map: dict[str, list[str]] = {}
+            for w, wt in ((1.0, "w1"), (1.5, "w1p5"), (2.0, "w2")):
+                c0_p = str(pdir / f"c0_gen_50k_{wt}.pt")
+                eid = f"REVO_B200K_200k_exp50k_{wt}"
+                c0_map[wt] = c0_p
+                dep_map[wt] = [eid]
+                jobs.append({"id": eid, "kind": "export_c0", "ckpt": str(ck200), "out": c0_p, "n": n_50k, "w": w, "audit_real": "", "audit_out": "", "deps": []})
+            cells_200k = [
+                ("REVO_B200K_200k_sde250_a1_w1_50k", "revo_w1_200k", "sde:250", 1.0, "w1"),
+                ("REVO_B200K_200k_sde250_a4_w1_50k", "revo_w1_200k", "sde:250", 4.0, "w1"),
+                ("REVO_B200K_200k_sde250_a1_pcfg_w1p5_50k", "revo_pcfg_w1p5_200k", "sde:250", 1.0, "w1p5"),
+                ("REVO_B200K_200k_e5_a8_w1_50k", "revo_w1_200k", "euler:5", 8.0, "w1"),
+                ("REVO_B200K_200k_e5_a8_pcfg_w2_50k", "revo_pcfg_w2_200k", "euler:5", 8.0, "w2"),
+            ]
+            for jid, tag, cfgs, alpha, wt in cells_200k:
+                _append_fid_job_or_sharded(
+                    jobs,
+                    {
+                        "id": jid, "kind": "fid", "ckpt": str(ck200), "tag": tag, "configs": cfgs,
                         "n": n_50k, "alpha": alpha, "guidance": "none", "w": 1.0,
                         "c0": c0_map[wt], "csv": str(csv_p), "bs": bs, "compile_eval": True, "deps": dep_map[wt],
                     },

@@ -14,6 +14,8 @@ RUNS = [
     ("online_13m_b", "SiT-B/2 (13.53M Online Prior)"),
     ("online_13m_xl", "SiT-XL/2 (13.53M Online Prior)"),
     ("coprior_30m_b_400k", "CoPrior-B/2 (30.86M Online Prior + 10K Cooldown, 400K)"),
+    ("revo_30m_b_200k", "REVO-B/2 (30.86M Prior, Freeze DINO@50K, p_drop_c=0.10, 200K)"),
+    ("revo_30m_xl_400k", "REVO-XL/2 (30.86M Prior, Freeze DINO@50K, p_drop_c=0.10, 400K)"),
 ]
 
 

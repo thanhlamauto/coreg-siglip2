@@ -57,9 +57,42 @@ def test_cooldown_lr_and_optimize_ddp_fix() -> None:
     assert abs(_cosine_lr(10_000, 10_000, 3e-4, 1e-5) - 1e-5) < 1e-9
     src_1s = (HERE / "train_1stage_online.py").read_text()
     assert "torch._dynamo.config.optimize_ddp = False" in src_1s, "Missing optimize_ddp=False in train_1stage_online.py!"
+    assert "--dino-freeze-step" in src_1s and "--dino-cosine-decay" in src_1s
     src_23 = (HERE.parent / "2026-12-23_nolsem_sc_100k" / "train_fast_sc.py").read_text()
     assert "torch._dynamo.config.optimize_ddp = False" in src_23, "Missing optimize_ddp=False in train_fast_sc.py!"
-    print("[PASS] cooldown cosine LR & optimize_ddp=False fix verified in both DDP trainers")
+    print("[PASS] cooldown cosine LR, dino-freeze flags & optimize_ddp=False fix verified in both DDP trainers")
+
+
+def test_dino_freeze_after_opt_restore() -> None:
+    torch.manual_seed(7)
+    sit = nn.Linear(16, 16)
+    vreg = nn.Linear(16, 16)
+    opt = torch.optim.AdamW([{"params": list(sit.parameters()), "lr": 1e-2}, {"params": list(vreg.parameters()), "lr": 1e-2}], weight_decay=1e-2)
+    # Step 1 populates AdamW state for both groups (simulating pre-50K checkpoint)
+    (sit(torch.randn(4, 16)) + vreg(torch.randn(4, 16))).pow(2).mean().backward()
+    opt.step()
+    opt_state_sd = copy.deepcopy(opt.state_dict())
+
+    # Restore AdamW state, THEN freeze vreg_tail (exact startup order for resuming 0050000.pt)
+    opt.load_state_dict(opt_state_sd)
+    vreg.eval()
+    for p in vreg.parameters():
+        p.requires_grad = False
+        p.grad = None
+    opt.param_groups[1]["lr"] = 0.0
+    vreg_cs0 = param_checksum(vreg.parameters())
+    sit_cs0 = param_checksum(sit.parameters())
+
+    for _ in range(2):
+        opt.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            c0 = vreg(torch.randn(4, 16))
+        sit(c0.detach()).pow(2).mean().backward()
+        opt.step()
+
+    assert param_checksum(vreg.parameters()) == vreg_cs0, "vreg_tail drifted while frozen after AdamW restore!"
+    assert param_checksum(sit.parameters()) != sit_cs0, "sit did not update while vreg_tail was frozen!"
+    print("[PASS] dino_freeze bit-exact after AdamW state restore")
 
 
 def test_zero_gradient_leak() -> None:
@@ -299,25 +332,63 @@ def test_sharding_bounds_and_xl_dag() -> None:
             for j in jcp4:
                 for d in j.get("deps", []):
                     assert d in jcp4_ids, f"Missing COPRIOR_B400K(4) dep {d} for {j['id']}"
+
+            # REVO-B/2 200K DAG (100K + 200K)
+            rb_ck = w / "revo_30m_b_200k" / "checkpoints"
+            rb_ck.mkdir(parents=True, exist_ok=True)
+            for nm_ck in ("0100000.pt", "0200000.pt"):
+                (rb_ck / nm_ck).touch()
+            os.environ["EVAL_SHARDS"] = "1"
+            jrb1 = jobs_20261225.build_jobs("REVO_B200K")
+            assert len(jrb1) == 10, f"Expected 10 REVO_B200K jobs (EVAL_SHARDS=1), got {len(jrb1)}"
+            os.environ["EVAL_SHARDS"] = "4"
+            jrb4 = jobs_20261225.build_jobs("REVO_B200K")
+            assert len(jrb4) == 34, f"Expected 34 REVO_B200K jobs (EVAL_SHARDS=4), got {len(jrb4)}"
+            jrb4_ids = {j["id"] for j in jrb4}
+            assert sum(1 for j in jrb4 if j.get("merge_shards") == 4) == 6
+            for j in jrb4:
+                for d in j.get("deps", []):
+                    assert d in jrb4_ids, f"Missing REVO_B200K(4) dep {d} for {j['id']}"
+
+            # REVO-XL/2 400K DAG (both 3-ckpt 100K/200K/400K and 4-ckpt 50K/100K/200K/400K)
+            rx_ck = w / "revo_30m_xl_400k" / "checkpoints"
+            rx_ck.mkdir(parents=True, exist_ok=True)
+            for nm_ck in ("0100000.pt", "0200000.pt", "0400000.pt"):
+                (rx_ck / nm_ck).touch()
+            os.environ["EVAL_SHARDS"] = "1"
+            assert len(jobs_20261225.build_jobs("REVO_XL400K")) == 18
+            os.environ["EVAL_SHARDS"] = "4"
+            assert len(jobs_20261225.build_jobs("REVO_XL400K")) == 66
+            (rx_ck / "0050000.pt").touch()
+            os.environ["EVAL_SHARDS"] = "1"
+            assert len(jobs_20261225.build_jobs("REVO_XL400K")) == 20
+            os.environ["EVAL_SHARDS"] = "4"
+            jrx4 = jobs_20261225.build_jobs("REVO_XL400K")
+            assert len(jrx4) == 72
+            jrx4_ids = {j["id"] for j in jrx4}
+            assert sum(1 for j in jrx4 if j.get("merge_shards") == 4) == 13
+            for j in jrx4:
+                for d in j.get("deps", []):
+                    assert d in jrx4_ids, f"Missing REVO_XL400K(4) dep {d} for {j['id']}"
     finally:
         if old_es is None:
             os.environ.pop("EVAL_SHARDS", None)
         else:
             os.environ["EVAL_SHARDS"] = old_es
     # Shards and their merge must resolve to one work directory, or the merge cannot find the shards.
-    by_cell: dict[str, set[str]] = {}
-    for j in jxl8:
-        if j["kind"] == "fid":
-            cell = j["id"].rsplit("_", 1)[0]
-            by_cell.setdefault(cell, set()).add(j.get("work_id", j["id"]))
-    assert len(by_cell) == 5 and all(len(v) == 1 for v in by_cell.values()), f"Shard/merge work dirs differ: {by_cell}"
-    by_cell_cp: dict[str, set[str]] = {}
-    for j in jcp4:
-        if j["kind"] == "fid":
-            cell = j["id"].rsplit("_", 1)[0]
-            by_cell_cp.setdefault(cell, set()).add(j.get("work_id", j["id"]))
-    assert len(by_cell_cp) == 13 and all(len(v) == 1 for v in by_cell_cp.values()), f"CoPrior shard/merge work dirs differ: {by_cell_cp}"
-    print("[PASS] sharding bounds & O1B (26) / O1XL (7@1, 47@8) / COPRIOR_B400K (20@1, 72@4) DAG validated")
+    for label, jlist, ncells in (
+        ("O1XL", jxl8, 5),
+        ("COPRIOR_B400K", jcp4, 13),
+        ("REVO_B200K", jrb4, 6),
+        ("REVO_XL400K", jrx4, 13),
+    ):
+        by_cell: dict[str, set[str]] = {}
+        for j in jlist:
+            if j["kind"] == "fid":
+                cell = j["id"].rsplit("_", 1)[0]
+                by_cell.setdefault(cell, set()).add(j.get("work_id", j["id"]))
+        assert len(by_cell) == ncells and all(len(v) == 1 for v in by_cell.values()), f"{label} shard/merge work dirs differ: {by_cell}"
+    print("[PASS] sharding bounds & O1B/O1XL/COPRIOR_B400K/REVO_B200K/REVO_XL400K DAG + work_id parity validated")
 
 
 def test_torch_scorer_command() -> None:
@@ -350,6 +421,7 @@ if __name__ == "__main__":
     test_exact_param_count()
     test_cooldown_lr_and_optimize_ddp_fix()
     test_torch_scorer_command()
+    test_dino_freeze_after_opt_restore()
     test_zero_gradient_leak()
     test_1stage_warmup_and_postwarmup()
     test_sampling_cfg_val_loss_and_ckpt()

@@ -164,6 +164,8 @@ def main() -> None:
     ap.add_argument("--lam-repa", type=float, default=0.5)
     ap.add_argument("--ema-decay", type=float, default=0.9999)
     ap.add_argument("--num-unfrozen", type=int, default=4)
+    ap.add_argument("--dino-freeze-step", type=int, default=0, help="If > 0, freeze vreg_tail (eval + no_grad, skip DDP/bwd) at cur_step >= dino_freeze_step")
+    ap.add_argument("--dino-cosine-decay", action="store_true", help="Cosine-decay lr_dino -> 0 between warmup_steps and dino_freeze_step")
     ap.add_argument("--p-drop-c", type=float, default=0.0, help="Option 1 default = 0.0 (disabled)")
     # Online Detached Flow Prior (default = exact 13,526,528 params)
     ap.add_argument("--prior-hidden", type=int, default=1024)
@@ -189,7 +191,7 @@ def main() -> None:
     ap.add_argument("--diag-steps", default="")
     ap.add_argument("--diag-every", type=int, default=5_000)
     ap.add_argument("--log-every", type=int, default=50)
-    ap.add_argument("--num-workers", type=int, default=4)
+    ap.add_argument("--num-workers", type=int, default=int(os.environ.get("NUM_WORKERS", "4")))
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--no-bf16-comm", action="store_true")
@@ -278,9 +280,9 @@ def main() -> None:
         (run_dir / "config.json").write_text(json.dumps(cfg_save, indent=2))
         log(
             f"[start] run={args.run_name} arch={args.arch} world={world} local_bs={local_bs} mb={micro_bs} "
-            f"stop={args.stop_step} p_drop_c={args.p_drop_c} prior={n_prior_params/1e6:.2f}M "
-            f"k={args.prior_k_times} lr_prior={args.lr_prior:.1e} ema_prior={args.ema_prior} "
-            f"cooldown={args.prior_cooldown_steps}",
+            f"stop={args.stop_step} dino_freeze={args.dino_freeze_step} p_drop_c={args.p_drop_c} "
+            f"prior={n_prior_params/1e6:.2f}M k={args.prior_k_times} lr_prior={args.lr_prior:.1e} "
+            f"ema_prior={args.ema_prior} cooldown={args.prior_cooldown_steps}",
             is_main,
         )
 
@@ -474,6 +476,21 @@ def main() -> None:
 
     ddp_vreg_active: nn.Module | None = None
     fwd_vreg_exec: nn.Module | None = None
+    vreg_is_frozen = False
+    vreg_freeze_cs0: float | None = None
+
+    def _freeze_vreg_tail(st: int) -> None:
+        nonlocal vreg_is_frozen, vreg_freeze_cs0
+        if vreg_is_frozen:
+            return
+        vreg_tail.eval()
+        for p in vreg_tail.parameters():
+            p.requires_grad = False
+            p.grad = None
+        opt.param_groups[1]["lr"] = 0.0
+        vreg_freeze_cs0 = param_checksum(vreg_tail.parameters())
+        vreg_is_frozen = True
+        log(f"[dino-freeze] step={st} vreg_tail frozen (eval, no_grad, 0 grad/comm)", is_main)
 
     def _setup_vreg_ddp() -> None:
         nonlocal ddp_vreg_active, fwd_vreg_exec
@@ -482,7 +499,10 @@ def main() -> None:
         ddp_vreg_active = _wrap_ddp(vreg_tail, local_rank, is_ddp, use_bf16_hook=use_bf16_comm)
         fwd_vreg_exec = _compile_if(ddp_vreg_active, "vreg_tail_ddp" if is_ddp else "vreg_tail")
 
-    if cur_step >= args.warmup_steps:
+    start_dino_frozen = (args.dino_freeze_step > 0) and (cur_step >= args.dino_freeze_step)
+    if start_dino_frozen:
+        _freeze_vreg_tail(cur_step)
+    elif cur_step >= args.warmup_steps:
         _setup_vreg_ddp()
 
     # Eval assets (rank 0 only)
@@ -706,9 +726,19 @@ def main() -> None:
     while cur_step < args.stop_step:
         imgs_u8, lat_raw, y_all = next(data_iter)
         in_warmup = cur_step < args.warmup_steps
+        dino_frozen = (args.dino_freeze_step > 0) and (cur_step >= args.dino_freeze_step)
         run_prior_step = cur_step >= args.prior_start_step
-        if (not in_warmup) and (fwd_vreg_exec is None):
+        if dino_frozen and (not vreg_is_frozen):
+            _freeze_vreg_tail(cur_step)
+        if (not in_warmup) and (not dino_frozen) and (fwd_vreg_exec is None):
             _setup_vreg_ddp()
+        if args.dino_cosine_decay and (not in_warmup) and (not dino_frozen) and args.dino_freeze_step > args.warmup_steps:
+            opt.param_groups[1]["lr"] = _cosine_lr(
+                cur_step - args.warmup_steps + 1,
+                args.dino_freeze_step - args.warmup_steps,
+                args.lr_dino,
+                0.0,
+            )
         want_log = ((cur_step + 1) % args.log_every == 0) or ((cur_step + 1) == args.stop_step)
         opt.zero_grad(set_to_none=True)
         if run_prior_step:
@@ -739,7 +769,7 @@ def main() -> None:
                     )
                     vreg_sync_ctx = (
                         ddp_vreg_active.no_sync()
-                        if (is_ddp and not is_last_mb and not in_warmup and ddp_vreg_active is not None)
+                        if (is_ddp and not is_last_mb and not in_warmup and not dino_frozen and ddp_vreg_active is not None)
                         else contextlib.nullcontext()
                     )
                     prior_sync_ctx = (
@@ -751,6 +781,12 @@ def main() -> None:
                             c0 = h_cls_f_f32.detach()
                             raw_rms_b = ref_rms_b = h_cls_f_f32.pow(2).mean(-1).sqrt()
                             cos_b = torch.ones_like(raw_rms_b)
+                        elif dino_frozen:
+                            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+                                u_cur, _ = vreg_tail(h7)
+                            c0, raw_rms_b, ref_rms_b = apply_reference_rms_constraint(u_cur.float(), h_cls_f_f32, eps=1e-6)
+                            c0 = c0.detach()
+                            cos_b = F.cosine_similarity(c0, h_cls_f_f32, dim=-1)
                         else:
                             assert fwd_vreg_exec is not None
                             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
@@ -814,7 +850,11 @@ def main() -> None:
                 micro_bs = new_mb
 
         gn_sit_t = torch.nn.utils.clip_grad_norm_(non_head_sit_params, 1.0, foreach=True)
-        gn_dino_t = torch.nn.utils.clip_grad_norm_(dino_no_sig_params, 1.0, foreach=True) if (not in_warmup) else zero_t
+        gn_dino_t = (
+            torch.nn.utils.clip_grad_norm_(dino_no_sig_params, 1.0, foreach=True)
+            if (not in_warmup and not dino_frozen)
+            else zero_t
+        )
         gn_prior_t = torch.nn.utils.clip_grad_norm_(prior_params, 1.0, foreach=True) if run_prior_step else zero_t
 
         opt.step()
@@ -1012,6 +1052,8 @@ def main() -> None:
     assert param_checksum(dino_early.parameters()) == dino_early_cs0, "dino_early drifted!"
     assert param_checksum(vreg_tail.log_sigma_head.parameters()) == log_sigma_cs0, "log_sigma_head drifted!"
     assert param_checksum(head_c_params) == 0.0, "final_linear_cls must remain exact 0.0!"
+    if vreg_freeze_cs0 is not None:
+        assert param_checksum(vreg_tail.parameters()) == vreg_freeze_cs0, "vreg_tail drifted after dino_freeze_step!"
 
     if args.smoke or (cur_step not in save_steps):
         save_ckpt(cur_step, f"{cur_step:07d}.pt")
