@@ -5,8 +5,8 @@ Supports runs:
   O1B           -> online_13m_b       (SiT-B/2, 13.53M Online Detached Prior, Option 1)
   O1XL          -> online_13m_xl      (SiT-XL/2, 13.53M Online Detached Prior, Option 1)
   COPRIOR_B400K -> coprior_30m_b_400k (CoPrior-B/2, 30.86M Prior + 10K cooldown, 400K)
-  REVO_B200K    -> revo_30m_b_200k    (REVO-B/2, 30.86M Prior, freeze DINO@50K, p_drop_c=0.10, 200K)
-  REVO_XL400K   -> revo_30m_xl_400k   (REVO-XL/2, 30.86M Prior, freeze DINO@50K, p_drop_c=0.10, 400K)
+  REVO_B200K    -> revo_30m_b_200k    (REVO-B/2, 30.86M Prior, freeze DINO@50K, p_drop_c=0.0, 200K)
+  REVO_XL400K   -> revo_30m_xl_400k   (REVO-XL/2, 30.86M Prior, freeze DINO@50K, p_drop_c=0.0, 400K)
 
 Evaluates checkpoints directly from the single-stage run:
   - O1B (SiT-B/2, 26 jobs/run):
