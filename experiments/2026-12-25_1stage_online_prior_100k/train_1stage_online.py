@@ -89,6 +89,17 @@ def _cosine_lr(step_1based: int, total_steps: int, base_lr: float, min_lr: float
     return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * frac))
 
 
+def _sample_t_cls(t_b: torch.Tensor, mode: str) -> torch.Tensor:
+    """Sample CLS noise level t_c <= t_b: 'none' keeps t_c=t_b; 'mix' uses 50% t_b, 25% U(0,t_b), 25% 0."""
+    if mode == "none":
+        return t_b
+    if mode == "mix":
+        u_mode = torch.rand_like(t_b)
+        t_rand = t_b * torch.rand_like(t_b)
+        return torch.where(u_mode < 0.50, t_b, torch.where(u_mode < 0.75, t_rand, torch.zeros_like(t_b)))
+    raise ValueError(f"Unknown --async-cls-mode: {mode}")
+
+
 def _decode_moments_to_z0(lat_raw: torch.Tensor, scale: float = SD_VAE_SCALE) -> torch.Tensor:
     """Sample SD-VAE latent z_0 from cached fp16 [mean, std] (B, 8, 32, 32) or (B, 4, 32, 32) directly."""
     lf = lat_raw.float()
@@ -167,6 +178,8 @@ def main() -> None:
     ap.add_argument("--dino-freeze-step", type=int, default=0, help="If > 0, freeze vreg_tail (eval + no_grad, skip DDP/bwd) at cur_step >= dino_freeze_step")
     ap.add_argument("--dino-cosine-decay", action="store_true", help="Cosine-decay lr_dino -> 0 between warmup_steps and dino_freeze_step")
     ap.add_argument("--p-drop-c", type=float, default=0.0, help="Option 1 default = 0.0 (disabled)")
+    ap.add_argument("--async-cls-mode", default="none", choices=("none", "mix"), help="CLS noise schedule during SiT training: none (t_c=t) or mix (50%% t_c=t, 25%% t_c~U(0,t), 25%% t_c=0)")
+    ap.add_argument("--freeze-prior", action="store_true", help="Freeze Online Flow Prior (skip prior_fm_loss, opt_prior.step, EMA update)")
     # Online Detached Flow Prior (default = exact 13,526,528 params)
     ap.add_argument("--prior-hidden", type=int, default=1024)
     ap.add_argument("--prior-cond", type=int, default=256)
@@ -281,6 +294,7 @@ def main() -> None:
         log(
             f"[start] run={args.run_name} arch={args.arch} world={world} local_bs={local_bs} mb={micro_bs} "
             f"stop={args.stop_step} dino_freeze={args.dino_freeze_step} p_drop_c={args.p_drop_c} "
+            f"async_cls={args.async_cls_mode} freeze_prior={args.freeze_prior} "
             f"prior={n_prior_params/1e6:.2f}M k={args.prior_k_times} lr_prior={args.lr_prior:.1e} "
             f"ema_prior={args.ema_prior} cooldown={args.prior_cooldown_steps}",
             is_main,
@@ -471,8 +485,16 @@ def main() -> None:
     fwd_repa_tail = _compile_if(repa_tail, "repa_tail")
     ddp_sit_active = _wrap_ddp(MainNoClsWrapper(raw_model), local_rank, is_ddp, use_bf16_hook=use_bf16_comm)
     fwd_sit_exec = _compile_if(ddp_sit_active, "sit_nocls_ddp" if is_ddp else "sit_nocls")
-    ddp_prior = _wrap_ddp(prior_model, local_rank, is_ddp, use_bf16_hook=use_bf16_comm)
-    fwd_prior_exec = _compile_if(ddp_prior, "online_prior_ddp" if is_ddp else "online_prior")
+    ddp_prior: nn.Module | None = None
+    fwd_prior_exec: nn.Module | None = None
+    ema_prior_cs0: float | None = None
+    if args.freeze_prior:
+        prior_model.eval().requires_grad_(False)
+        ema_prior_cs0 = param_checksum(ema_prior.parameters())
+        log("[prior-freeze] prior_model & ema_prior frozen (0 grad/comm/update)", is_main)
+    else:
+        ddp_prior = _wrap_ddp(prior_model, local_rank, is_ddp, use_bf16_hook=use_bf16_comm)
+        fwd_prior_exec = _compile_if(ddp_prior, "online_prior_ddp" if is_ddp else "online_prior")
 
     ddp_vreg_active: nn.Module | None = None
     fwd_vreg_exec: nn.Module | None = None
@@ -727,7 +749,7 @@ def main() -> None:
         imgs_u8, lat_raw, y_all = next(data_iter)
         in_warmup = cur_step < args.warmup_steps
         dino_frozen = (args.dino_freeze_step > 0) and (cur_step >= args.dino_freeze_step)
-        run_prior_step = cur_step >= args.prior_start_step
+        run_prior_step = (not args.freeze_prior) and (cur_step >= args.prior_start_step)
         if dino_frozen and (not vreg_is_frozen):
             _freeze_vreg_tail(cur_step)
         if (not in_warmup) and (not dino_frozen) and (fwd_vreg_exec is None):
@@ -773,7 +795,9 @@ def main() -> None:
                         else contextlib.nullcontext()
                     )
                     prior_sync_ctx = (
-                        ddp_prior.no_sync() if (is_ddp and not is_last_mb and run_prior_step) else contextlib.nullcontext()
+                        ddp_prior.no_sync()
+                        if (is_ddp and not is_last_mb and run_prior_step and ddp_prior is not None)
+                        else contextlib.nullcontext()
                     )
 
                     with sit_sync_ctx, vreg_sync_ctx:
@@ -800,7 +824,7 @@ def main() -> None:
 
                         t_b = torch.rand((micro_bs,), device=dev, dtype=torch.float32)
                         t_img = t_b.view(-1, 1, 1, 1)
-                        t_cls = t_b.view(-1, 1)
+                        t_cls = _sample_t_cls(t_b, args.async_cls_mode).view(-1, 1)
                         eps_x = torch.randn_like(z0_b)
                         eps_c = torch.randn_like(c0)
                         x_t = (1.0 - t_img) * z0_b + t_img * eps_x
@@ -942,7 +966,7 @@ def main() -> None:
             save_ckpt(cur_step, "latest.pt")
 
     # Optional end-of-run frozen-DINO prior-only cosine cooldown
-    if target_cooldown_steps > 0 and prior_cooldown_done < target_cooldown_steps:
+    if (not args.freeze_prior) and target_cooldown_steps > 0 and prior_cooldown_done < target_cooldown_steps:
         remaining_cd = target_cooldown_steps - prior_cooldown_done
         log(
             f"[cooldown] starting frozen-DINO prior cooldown: {prior_cooldown_done} -> {target_cooldown_steps} "
@@ -1054,6 +1078,8 @@ def main() -> None:
     assert param_checksum(head_c_params) == 0.0, "final_linear_cls must remain exact 0.0!"
     if vreg_freeze_cs0 is not None:
         assert param_checksum(vreg_tail.parameters()) == vreg_freeze_cs0, "vreg_tail drifted after dino_freeze_step!"
+    if ema_prior_cs0 is not None:
+        assert param_checksum(ema_prior.parameters()) == ema_prior_cs0, "ema_prior drifted while --freeze-prior was set!"
 
     if args.smoke or (cur_step not in save_steps):
         save_ckpt(cur_step, f"{cur_step:07d}.pt")

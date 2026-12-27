@@ -36,7 +36,8 @@ from online_prior import (  # noqa: E402
     prior_fm_loss,
     sample_prior_euler,
 )
-from train_1stage_online import _cosine_lr, _decode_moments_to_z0  # noqa: E402
+from train_1stage_online import _cosine_lr, _decode_moments_to_z0, _sample_t_cls  # noqa: E402
+from p211_samplers import phi_alpha  # noqa: E402
 from eval_unified import _shard_bounds  # noqa: E402
 import jobs_20261225  # noqa: E402
 
@@ -417,11 +418,31 @@ def test_torch_scorer_command() -> None:
     print("[PASS] FID scorer selection (torch / tf) OK")
 
 
+def test_async_cls_and_phi_alpha_inf() -> None:
+    torch.manual_seed(123)
+    t_b = torch.rand(10_000)
+    t_none = _sample_t_cls(t_b, "none")
+    assert torch.equal(t_none, t_b), "_sample_t_cls(none) must equal t_b"
+    t_mix = _sample_t_cls(t_b, "mix")
+    assert bool((t_mix >= 0.0).all() and (t_mix <= t_b).all()), "t_mix must satisfy 0 <= t_c <= t_b"
+    f_eq = float((t_mix == t_b).float().mean().item())
+    f_zero = float((t_mix == 0.0).float().mean().item())
+    f_mid = float(((t_mix > 0.0) & (t_mix < t_b)).float().mean().item())
+    assert 0.47 <= f_eq <= 0.53, f"Expected ~0.50 exact t_b, got {f_eq:.3f}"
+    assert 0.22 <= f_zero <= 0.28, f"Expected ~0.25 zeros, got {f_zero:.3f}"
+    assert 0.22 <= f_mid <= 0.28, f"Expected ~0.25 strictly between (0, t_b), got {f_mid:.3f}"
+    assert phi_alpha(1.0, float("inf")) == 0.0
+    assert phi_alpha(0.5, float("inf")) == 0.0
+    assert phi_alpha(1.0, 8.0) == 1.0
+    print(f"[PASS] async_cls mix (eq={f_eq:.3f}, mid={f_mid:.3f}, zero={f_zero:.3f}) & phi_alpha(inf)=0.0 OK")
+
+
 if __name__ == "__main__":
     test_exact_param_count()
     test_cooldown_lr_and_optimize_ddp_fix()
     test_torch_scorer_command()
     test_dino_freeze_after_opt_restore()
+    test_async_cls_and_phi_alpha_inf()
     test_zero_gradient_leak()
     test_1stage_warmup_and_postwarmup()
     test_sampling_cfg_val_loss_and_ckpt()

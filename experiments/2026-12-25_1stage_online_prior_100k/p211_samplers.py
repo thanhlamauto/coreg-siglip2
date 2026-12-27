@@ -21,6 +21,8 @@ from models_fast import NULL_LABEL
 
 
 def phi_alpha(t: float, alpha: float) -> float:
+    if math.isinf(alpha):
+        return 0.0
     if t <= 0.0:
         return 0.0
     if t >= 1.0:
