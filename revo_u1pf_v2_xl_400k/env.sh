@@ -7,6 +7,8 @@ export PYBIN="${PYBIN:-$ROOT/venv/bin/python}" ADM_PYTHON="${ADM_PYTHON:-$ROOT/v
 export HF_REPO="${HF_REPO:-LamTNguyen/revo-sitb-200k}" HF_PREFIX="${HF_PREFIX:-runs/$RUN}" HF_HUB_DISABLE_XET=1 HF_HUB_DISABLE_TELEMETRY=1
 # W&B: the ICML-REPA project is on CoreWeave Forge. For wandb.ai: export WANDB_BASE_URL=https://api.wandb.ai and your own WANDB_ENTITY, WANDB_PROJECT.
 export WANDB_BASE_URL="${WANDB_BASE_URL:-https://api.forge.coreweave.com}" WANDB_ENTITY="${WANDB_ENTITY-icml_repa}" WANDB_PROJECT="${WANDB_PROJECT:-ICML-REPA}" WANDB_DIR="${WANDB_DIR:-$ROOT/wandb}"; mkdir -p "$WANDB_DIR"
+# LOCAL_ONLY=1: no W&B and no upload. `smoke` remembers it for the later commands.
+[[ -n "${LOCAL_ONLY:-}" || ! -s "$OUT_DIR/local_only" ]] || LOCAL_ONLY="$(cat "$OUT_DIR/local_only")"; export LOCAL_ONLY="${LOCAL_ONLY:-0}"; [[ "$LOCAL_ONLY" == 1 ]] && WANDB_PROJECT=""
 export HF_HUB_CACHE="${XL_HUB:-$ROOT/hf/hub}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 DIFFUSERS_OFFLINE=1   # only fetch_assets.py, creds.py and hf_sidecar.py go online
 export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}" PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}" COMPILE_MODE="${COMPILE_MODE:-block}"
 export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$ROOT/inductor_cache}" TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$ROOT/triton_cache}" PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"

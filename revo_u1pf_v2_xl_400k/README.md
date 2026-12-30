@@ -17,6 +17,7 @@ bash run_xl_400k.sh status
 
 | variable | default |
 |---|---|
+| `LOCAL_ONLY=1` | set it before `smoke` when the machine cannot upload to Hugging Face or log to W&B: no keys are needed, all results stay in `$ROOT`, and `pack` makes one small archive to send back |
 | `HF_REPO`, `HF_PREFIX` | `LamTNguyen/revo-sitb-200k` (private), `runs/u1pf_v2_xl_400k` |
 | `WANDB_BASE_URL`, `WANDB_ENTITY`, `WANDB_PROJECT` | CoreWeave Forge `https://api.forge.coreweave.com`, `icml_repa`, `ICML-REPA`. For wandb.ai: `https://api.wandb.ai` and your own entity |
 | `DATA_DIR`, `ADM_DIR`, `EVAL_DIR`, `PYBIN` | inside `$ROOT`; point them to existing copies to skip downloads |

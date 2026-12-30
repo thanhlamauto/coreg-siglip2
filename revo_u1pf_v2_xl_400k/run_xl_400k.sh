@@ -4,16 +4,24 @@
 #   bash run_xl_400k.sh run400k     background: training, FID-10K at 50K/100K/200K/300K, the FID-50K table at 400K, uploads
 #   bash run_xl_400k.sh eval400k    background: only the 400K table (downloads the checkpoint from HF if it is not here)
 #   bash run_xl_400k.sh status      progress
+#   bash run_xl_400k.sh pack        one small archive with every log, table and some images (no checkpoints), to send back
 #   bash run_xl_400k.sh stop        stop the background job; the same command continues it from the last 2,500 steps
+# export LOCAL_ONLY=1 before 'smoke': no Hugging Face upload and no W&B, no keys needed; everything stays in $ROOT.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 WHAT="${1:-}"
-case "$WHAT" in smoke|run400k|eval400k|status|stop|_run400k|_eval400k) ;; *) sed -n 3,7p run_xl_400k.sh; exit 2 ;; esac
+case "$WHAT" in smoke|run400k|eval400k|status|pack|stop|_run400k|_eval400k) ;; *) sed -n 3,9p run_xl_400k.sh; exit 2 ;; esac
 source ./env.sh || exit 1
 : "${ROOT:?}" "${OUT_DIR:?}" "${WORK:?}" "${OUT:?}"
 say() { echo "[$(date '+%F %T')] $*"; }
 die() { say "FAILED: $*"; exit 1; }
 alive() { [[ -s "$1" ]] && kill -0 "$(cat "$1")" 2>/dev/null; }
+
+pack() {
+  local f="$OUT_DIR/u1pf_v2_xl_results.tar.gz"
+  (cd "$OUT_DIR" && find . -path ./_smoke -prune -o -type f \( -name '*.csv' -o -name '*.json' -o -name '*.jsonl' -o -name '*.md' -o -name '*.txt' -o -name '*.log' -o -name 'step_0[0-9][05]0000.png' \) -print0 | tar czf "$f.tmp" --null -T -) && mv "$f.tmp" "$f" && say "results to send back: $f ($(du -h "$f" | cut -f1))"
+}
+[[ "$WHAT" == pack ]] && { pack; exit; }
 
 if [[ "$WHAT" == status ]]; then
   for m in smoke run400k eval400k; do
@@ -43,7 +51,7 @@ if [[ "$WHAT" != _* ]]; then
   for m in smoke run400k eval400k; do alive "$OUT_DIR/$m.pid" && die "$m is already running (pid $(cat "$OUT_DIR/$m.pid")): see 'status'"; done
   if [[ "$WHAT" != smoke ]]; then
     [[ -s "$OUT_DIR/smoke_ok.txt" ]] || die "run 'smoke' first"
-    "$PYBIN" creds.py check || die "credentials"
+    [[ "$LOCAL_ONLY" == 1 ]] || "$PYBIN" creds.py check || die "credentials (or export LOCAL_ONLY=1)"
     : > "$OUT_DIR/$WHAT.rc"
     setsid nohup bash run_xl_400k.sh "_$WHAT" < /dev/null >> "$OUT_DIR/logs/$WHAT.log" 2>&1 &
     echo $! > "$OUT_DIR/$WHAT.pid"; sleep 3
@@ -105,7 +113,7 @@ if [[ "$WHAT" == smoke ]]; then
       { [[ -x "$PYBIN" ]] || python3 -m venv "$ROOT/venv"; } && "$PYBIN" -m pip install -q -r requirements-train-cu128.txt || die "pip install"
     fi
   fi
-  HF_TOKEN="$HFT" "$PYBIN" creds.py check || die "credentials"
+  if [[ "$LOCAL_ONLY" == 1 ]]; then say "LOCAL_ONLY=1: no W&B, no Hugging Face upload"; else HF_TOKEN="$HFT" "$PYBIN" creds.py check || die "credentials (or export LOCAL_ONLY=1)"; fi
   say "downloads into $ROOT (skipped when present)"
   env -u HF_HUB_OFFLINE -u TRANSFORMERS_OFFLINE -u DIFFUSERS_OFFLINE ${HFT:+HF_TOKEN="$HFT"} "$PYBIN" fetch_assets.py "$ROOT" > "$OUT/logs/fetch.log" 2>&1 || { tail -n 20 "$OUT/logs/fetch.log"; die "downloads"; }
   if [[ ! -x "$ADM_PYTHON" ]] && command -v uv > /dev/null; then
@@ -143,7 +151,7 @@ if [[ "$WHAT" == smoke ]]; then
     find "$WORK/checkpoints" -name '*.pt' -type f -delete; export MICRO_BS=$((MICRO_BS / 2))
   done
   "$PYBIN" check_smoke.py "$WORK" || die "smoke log"
-  [[ -s "$WORK/wandb_url.txt" ]] || die "the smoke run did not reach W&B: grep wandb $OUT/logs/train.log"
+  [[ "$LOCAL_ONLY" == 1 || -s "$WORK/wandb_url.txt" ]] || die "the smoke run did not reach W&B: grep wandb $OUT/logs/train.log"
   export XL_TEST=1 ADM_BACKEND=torch
   score 60 || { tail -n 15 "$OUT"/logs/{cls,eval}_60*.log; die "evaluation"; }
   [[ -s "$OUT/latency_60.json" ]] || { tail -n 15 "$OUT/logs/latency_60.log"; die "latency"; }
@@ -153,10 +161,10 @@ if [[ "$WHAT" == smoke ]]; then
     echo "smoke passed $(date -u '+%F %T') UTC, commit $(git rev-parse --short HEAD 2> /dev/null)"
     "$PYBIN" -c "import torch; print('torch', torch.__version__, torch.cuda.device_count(), 'x', torch.cuda.get_device_name(0))"
     echo "micro-batch $MICRO_BS x $((L / MICRO_BS)), peak VRAM $V GiB, ADM scorer $B"
-    "$PYBIN" check_smoke.py "$WORK" time "$OUT/latency_60.json" "$N"; cat "$WORK/wandb_url.txt"
+    "$PYBIN" check_smoke.py "$WORK" time "$OUT/latency_60.json" "$N"; cat "$WORK/wandb_url.txt" 2> /dev/null
   } > "$S/ok.txt"
-  HF_TOKEN="$HFT" "$PYBIN" creds.py smoke-ok "$S/ok.txt" || die "cannot write to $HF_REPO: the token needs write access"
-  echo "$MICRO_BS" > "$OUT_DIR/micro_bs"; echo "$B" > "$OUT_DIR/adm_backend"; cp "$S/ok.txt" "$OUT_DIR/smoke_ok.txt"; cat "$OUT_DIR/smoke_ok.txt"
+  [[ "$LOCAL_ONLY" == 1 ]] || HF_TOKEN="$HFT" "$PYBIN" creds.py smoke-ok "$S/ok.txt" || die "cannot write to $HF_REPO: the token needs write access"
+  echo "$LOCAL_ONLY" > "$OUT_DIR/local_only"; echo "$MICRO_BS" > "$OUT_DIR/micro_bs"; echo "$B" > "$OUT_DIR/adm_backend"; cp "$S/ok.txt" "$OUT_DIR/smoke_ok.txt"; cat "$OUT_DIR/smoke_ok.txt"
   find "$S" -name '*.pt' -type f -delete   # about 25 GB of smoke checkpoints; the logs stay
   say "SMOKE_OK in $((SECONDS - t0)) s. Next: bash run_xl_400k.sh run400k"
   exit 0
@@ -164,14 +172,16 @@ fi
 
 mkdir -p "$WORK" "$OUT/logs"; FIN="$OUT/SIDECAR_FINISH"; [[ -e "$FIN" ]] && mv "$FIN" "$FIN.old"
 if [[ "$WHAT" == eval400k && ! -s "$(ck 400000)" ]]; then
-  env -u HF_HUB_OFFLINE ${HFT:+HF_TOKEN="$HFT"} "$PYBIN" fetch_assets.py "$ROOT" --ckpt 400000 || die "no 400K checkpoint here or on HF"
+  env -u HF_HUB_OFFLINE ${HFT:+HF_TOKEN="$HFT"} "$PYBIN" fetch_assets.py "$ROOT" --ckpt 400000 || die "no $(ck 400000) and no copy on HF"
 fi
-HF_TOKEN="$HFT" "$PYBIN" hf_sidecar.py >> "$OUT/logs/sidecar.log" 2>&1 & SC=$!
+[[ "$LOCAL_ONLY" == 1 ]] || { HF_TOKEN="$HFT" "$PYBIN" hf_sidecar.py >> "$OUT/logs/sidecar.log" 2>&1 & SC=$!; }
 finish() {
-  "$PYBIN" eval_xl.py report; touch "$FIN"; wait "$SC"; local r=$?; SC=""; tail -n 1 "$OUT/logs/sidecar.log"
+  local r=0; "$PYBIN" eval_xl.py report; touch "$FIN"
+  [[ -z "$SC" ]] || { wait "$SC"; r=$?; SC=""; tail -n 1 "$OUT/logs/sidecar.log"; }
+  pack
   (( r == 0 )) || die "everything is computed, but the upload is incomplete: rerun '$WHAT' to retry it"
   [[ -z "${BAD:-}" ]] || die "not evaluated:$BAD. See $OUT/logs, then rerun '$WHAT'"
-  say "ALL_DONE $WHAT: $OUT/REPORT.md, https://huggingface.co/$HF_REPO/tree/main/$HF_PREFIX"
+  if [[ "$LOCAL_ONLY" == 1 ]]; then say "ALL_DONE $WHAT: $OUT/REPORT.md, checkpoints in $WORK/checkpoints"; else say "ALL_DONE $WHAT: $OUT/REPORT.md, https://huggingface.co/$HF_REPO/tree/main/$HF_PREFIX"; fi
 }
 BAD=""
 if [[ "$WHAT" == eval400k ]]; then score 400000 || BAD=" 400000"; finish; exit 0; fi
