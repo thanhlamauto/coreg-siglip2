@@ -90,11 +90,14 @@ train_to() {
   [[ -s "$(ck "$1")" ]]
 }
 score() {  # score STEP: finished files and cells are skipped
-  local s=$1 C D p=() r=0 i; C="$(ck "$s")"; D="$OUT/c0_$s"; [[ -e "$OUT/eval_$s.done" ]] && return 0; [[ -s "$C" ]] || { say "no $C"; return 1; }
+  local s=$1 C D p r=0 i pass; C="$(ck "$s")"; D="$OUT/c0_$s"; [[ -e "$OUT/eval_$s.done" ]] && return 0; [[ -s "$C" ]] || { say "no $C"; return 1; }
   say "evaluate step $s, ADM scorer: $ADM_BACKEND"; mkdir -p "$D/jobs" "$ADM_CACHE_DIR"; find "$D/jobs" -type f \( -name '*.lock' -o -name '*.fail' \) -delete   # left behind by a stopped run
-  one eval_xl.py cls "$C" "$D" "$s" > "$OUT/logs/cls_$s.log" 2>&1 || return 1
-  for ((i = 0; i < N; i++)); do CUDA_VISIBLE_DEVICES=${GPUS[i]} "$PYBIN" eval_xl.py worker "$C" "$D" "$s" "${GPUS[i]}" >> "$OUT/logs/eval_${s}_g$i.log" 2>&1 & p+=($!); done
-  for i in "${p[@]}"; do wait "$i" || r=1; done; (( r == 0 )) || return 1
+  for pass in 1 2; do   # pass 2 only adds the winners of the 400K sweep with 50K images
+    [[ $pass == 1 || "$s" == 400000 || "$s" == 60 ]] || break
+    one eval_xl.py cls "$C" "$D" "$s" >> "$OUT/logs/cls_$s.log" 2>&1 || return 1
+    p=(); for ((i = 0; i < N; i++)); do CUDA_VISIBLE_DEVICES=${GPUS[i]} "$PYBIN" eval_xl.py worker "$C" "$D" "$s" "${GPUS[i]}" >> "$OUT/logs/eval_${s}_g$i.log" 2>&1 & p+=($!); done
+    for i in "${p[@]}"; do wait "$i" || r=1; done; (( r == 0 )) || return 1
+  done
   if [[ "$s" == 400000 || "$s" == 60 ]] && [[ ! -s "$OUT/latency_$s.json" ]]; then one eval_xl.py latency "$C" "$OUT/latency_$s.json" > "$OUT/logs/latency_$s.log" 2>&1 || say "WARNING: no latency numbers, see $OUT/logs/latency_$s.log"; fi
   touch "$OUT/eval_$s.done"; "$PYBIN" eval_xl.py report > /dev/null; say "evaluated step $s"
 }

@@ -25,19 +25,34 @@ E5, E10, E50, SDE = ("euler", 5), ("euler", 10), ("euler", 50), ("sde", 250); K1
 T = (0.05, 0.75)   # interval of Joint-CFG
 # (CLS, solver, n, guidance, scale). CLS: "real", or "w<scale>" for the prior with Heun-20, "w<scale>h10" for Heun-10.
 MID = [(c, E10, K10, "none", 1.0) for c in ("real", "w1", "w1.5", "w1.6", "w1.75")]
-MIDS = [(c, SDE, K10, "none", 1.0) for c in ("w1", "w1.5", "w1.6", "w1.75")]
+J1, J2 = ("w1.35", SDE, "joint_cfg", 1.5), ("w1.5", SDE, "joint_cfg", 1.75)
 CELLS = {
-    50_000: MID, 100_000: MID + MIDS, 200_000: MID + MIDS, 300_000: MID,
-    400_000: [("real", E10, K10, "none", 1.0), ("w1.75", E5, K50, "none", 1.0), ("w1.6", E10, K50, "none", 1.0), ("w1.75", E10, K50, "none", 1.0), ("w1.6h10", E10, K50, "none", 1.0),
-              ("w1.5", E50, K50, "none", 1.0), ("w1.6", E50, K50, "none", 1.0), ("real", SDE, K10, "none", 1.0)]
-    + [(c, SDE, K50, "none", 1.0) for c in ("w1.6", "w1.5", "w1", "w1.35", "w1.75")] + [("w1.35", SDE, K50, "joint_cfg", 1.5), ("w1.5", SDE, K50, "joint_cfg", 1.75)],
+    50_000: MID, 100_000: MID, 200_000: MID + [(c, SDE, K10, "none", 1.0) for c in ("w1", "w1.6")], 300_000: MID,
+    400_000: [("real", E10, K10, "none", 1.0), ("real", SDE, K10, "none", 1.0), ("w1.75", E5, K50, "none", 1.0), ("w1.6", E10, K50, "none", 1.0), ("w1.75", E10, K50, "none", 1.0), ("w1.6h10", E10, K50, "none", 1.0), ("w1.6", E50, K50, "none", 1.0)]
+    + [(c, SDE, K10, "none", 1.0) for c in ("w1.35", "w1.5", "w1.6", "w1.75")] + [(c, v, K10, g, w) for c, v, g, w in (J1, J2)] + [("w1", SDE, K50, "none", 1.0)],
 }
-REAL = CELLS
-if TEST: CELLS = {60: [("real", ("euler", 2), 64, "none", 1.0), ("w1.6h10", ("euler", 2), 64, "none", 1.0), ("w1.35", ("sde", 6), 64, "joint_cfg", 1.5), ("w1.5", ("sde", 6), 64, "cfg_y", 1.5)]}
+# After the FID-10K sweep, the best prior scale and the best Joint-CFG setting are scored again with 50K images (second pass).
+SWEEP = {400_000: (K50, [[c for c in CELLS[400_000] if c[1] == SDE and c[2] == K10 and c[0] != "real" and (c[3] != "none") == joint] for joint in (False, True)])}
+REAL = {**CELLS, 400_000: CELLS[400_000] + [("w1.6", SDE, K50, "none", 1.0), ("w1.5", SDE, K50, "joint_cfg", 1.75)]}   # for the time estimate
+if TEST:
+    S6 = ("sde", 6); CELLS = {60: [("real", ("euler", 2), 64, "none", 1.0), ("w1.6h10", ("euler", 2), 64, "none", 1.0), ("w1.35", S6, 64, "joint_cfg", 1.5), ("w1.5", S6, 64, "joint_cfg", 1.75), ("w1.5", S6, 64, "none", 1.0), ("w1.6", S6, 64, "none", 1.0)]}
+    SWEEP = {60: (128, [CELLS[60][4:6], CELLS[60][2:4]])}
 FIELDS = ["cell", "step", "n", "cls", "w_prior", "prior_solver", "prior_evals", "solver", "steps", "guidance", "cfg_scale", "cfg_tmin", "cfg_tmax", "sit_nfe", "fid", "sfid", "is", "precision", "recall", "scorer", "sampling_s"]
 name = lambda c: f"{c[0]}_{c[1][0]}{c[1][1]}_n{c[2]}" + ("" if c[3] == "none" else f"_{c[3]}{c[4]}")
 log = lambda *m: print(time.strftime("[%H:%M:%S]"), *m, flush=True)
 amp = lambda: torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.type == "cuda")
+
+
+def rows():
+    p = OUT / "fid.csv"; return list(csv.DictReader(open(p))) if p.is_file() else []
+
+
+def cells(step):
+    """Fixed cells, then the winners of the FID-10K sweep once all of its rows exist."""
+    out = list(CELLS[step]); n, groups = SWEEP.get(step, (0, []))
+    F = {r["cell"]: float(r["fid"]) for r in rows() if int(r["step"]) == step}
+    if groups and all(name(c) in F for q in groups for c in q): out += [(b[0], b[1], n, b[3], b[4]) for b in (min(q, key=lambda c: F[name(c)]) for q in groups)]
+    return out
 
 
 def parse_cls(c):
@@ -68,8 +83,8 @@ def real_cls(ck, rgb):
 
 def cmd_cls(ck, D, step):
     need = {}
-    for c in CELLS[step]: need[c[0]] = max(need.get(c[0], 0), c[2])
-    D.mkdir(parents=True, exist_ok=True); need = {k: n for k, n in need.items() if not (D / f"{k}.pt").is_file()}
+    for c in cells(step): need[c[0]] = max(need.get(c[0], 0), c[2])
+    D.mkdir(parents=True, exist_ok=True); need = {k: n for k, n in need.items() if not (D / f"{k}.pt").is_file() or len(torch.load(D / f"{k}.pt", weights_only=True)["c0"]) < n}
     if "real" in need:
         E = Path(os.environ["EVAL_DIR"]); p = E / "in1k_val_10k_bal.pt"; p = p if p.is_file() else E / "oracle_bal_10k.pt"; b = torch.load(p, map_location="cpu", weights_only=True); n = need.pop("real")
         assert torch.equal(b["y"][:n].long(), torch.arange(n) % 1000); atomic(D / "real.pt", lambda q: torch.save({"c0": real_cls(ck, b["rgb224_u8"][:n]), "evals": 0, "source": p.name}, q)); log("CLS real from", p.name)
@@ -124,8 +139,8 @@ def add_row(p, row):
 def cmd_worker(ck, D, step, gpu, N):
     """Every GPU makes its share of each cell; whoever is free first scores a cell whose shares are complete."""
     J = D / "jobs"; J.mkdir(parents=True, exist_ok=True); csv_p = OUT / "fid.csv"; bs = 8 if TEST else 250; ok = lambda j: (J / f"{j}.done").is_file(); bad = lambda j: (J / f"{j}.fail").is_file()
-    done = {(r["cell"], int(r["step"])) for r in csv.DictReader(open(csv_p))} if csv_p.is_file() else set(); jobs = []
-    for c in CELLS[step]:
+    done = {(r["cell"], int(r["step"])) for r in rows()}; jobs = []
+    for c in cells(step):
         if (name(c), step) not in done: jobs += [(f"{name(c)}_s{k}of{N}", c, k, []) for k in range(N)] + [(f"{name(c)}_score", c, None, [f"{name(c)}_s{k}of{N}" for k in range(N)])]
     net = vel = vae = None; failed = 0; shard = lambda c, k: D / f"{name(c)}_s{k}of{N}.npz"
     while todo := [j for j in jobs if not ok(j[0]) and not bad(j[0])]:
@@ -200,7 +215,7 @@ def cmd_adm_check(D):
 
 
 def cmd_report():
-    R = list(csv.DictReader(open(OUT / "fid.csv"))) if (OUT / "fid.csv").is_file() else []; g = lambda r: "none" if r["guidance"] == "none" else f"{'Joint-CFG' if r['guidance'] == 'joint_cfg' else 'label CFG'} {float(r['cfg_scale']):g}, t in [{r['cfg_tmin']}, {r['cfg_tmax']}]"
+    R = rows(); g = lambda r: "none" if r["guidance"] == "none" else f"{'Joint-CFG' if r['guidance'] == 'joint_cfg' else 'label CFG'} {float(r['cfg_scale']):g}, t in [{r['cfg_tmin']}, {r['cfg_tmax']}]"
     H = "| step | n | solver | CLS | prior solver | image guidance | SiT NFE | FID | sFID | IS | Precision | Recall |\n|---:|---:|---|---|---|---|---:|---:|---:|---:|---:|---:|"
     line = lambda r: f"| {r['step']} | {r['n']} | {r['solver']}-{r['steps']} | {'real' if r['cls'] == 'real' else 'prior w=' + format(float(r['w_prior']), 'g')} | {r['prior_solver'] or '-'} | {g(r)} | {r['sit_nfe']} | {float(r['fid']):.2f} | {float(r['sfid']):.2f} | {float(r['is']):.1f} | {float(r['precision']):.3f} | {float(r['recall']):.3f} |"
     R.sort(key=lambda r: (int(r["step"]), -int(r["n"]), r["solver"], int(r["steps"]), r["guidance"], r["cls"], float(r["w_prior"] or 0))); L = ["# REVO U1-PF v2, SiT-XL/2", "", "EMA weights, clean CLS from the first image step. FID-10K and FID-50K are not comparable.", "", H, *map(line, R)]
@@ -212,7 +227,8 @@ def cmd_report():
     F = [r for r in R if int(r["step"]) == 400_000 and int(r["n"]) == K50]; S = ["# U1-PF v2, SiT-XL/2, 400K steps (80 epochs), FID-50K", ""]
     if F:
         u, c = [min(q, key=lambda r: float(r["fid"])) if q else None for q in ([r for r in F if r["guidance"] == "none"], [r for r in F if r["guidance"] != "none"])]
-        S += [H, *map(line, F), "", "Best without image guidance: " + (f"**{float(u['fid']):.2f}** (prior w={u['w_prior']}, {u['solver']}-{u['steps']})" if u else "-"), "", "Best with Joint-CFG: " + (f"**{float(c['fid']):.2f}** (prior w={c['w_prior']}, {g(c)}, {c['sit_nfe']} NFE)" if c else "-")]
+        S += [H, *map(line, F), "", "Best without image guidance: " + (f"**{float(u['fid']):.2f}** (prior w={u['w_prior']}, {u['solver']}-{u['steps']})" if u else "-"), "", "With Joint-CFG: " + (f"**{float(c['fid']):.2f}** (prior w={c['w_prior']}, {g(c)}, {c['sit_nfe']} NFE)" if c else "-")]
+        S += ["", "Sweep with FID-10K. It chose the SDE-250 prior scale (among w > 1) and the Joint-CFG setting that were then scored with 50K images:", "", H, *map(line, [r for r in R if int(r["step"]) == 400_000 and int(r["n"]) == K10])]
     else: S += ["The 400K evaluation has not finished."]
     S += ["", "## Published numbers (from the papers, not measured here)", "", "| method | FID-50K | training |", "|---|---:|---|", "| DF-XL/2 | 1.93 | 80 epochs |", "| DF-XL/2 | 1.84 | 100 epochs |", "| REG-XL/2 | 1.86 | 80 epochs, with CFG |", "| RECON-XL/2 | 3.25 | 80 epochs, unguided |", "",
           "`prior w` above 1 is guidance of the CLS prior. It costs no extra SiT image evaluation, but it is guidance: only the row with w=1 and no image guidance is strictly unguided.",

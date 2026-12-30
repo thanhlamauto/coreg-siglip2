@@ -40,9 +40,10 @@ Euler or SDE-250 image sampler, clean CLS at every step, prior Heun-20 unless th
 
 | step | cells |
 |---|---|
-| 50K, 300K | FID-10K, Euler-10: real CLS, prior w = 1, 1.5, 1.6, 1.75 |
-| 100K, 200K | the same + SDE-250: w = 1, 1.5, 1.6, 1.75 |
-| 400K | FID-50K. SDE-250: w = 1, 1.35, 1.5, 1.6, 1.75, and Joint-CFG on t in [0.05, 0.75]: (w 1.35, scale 1.5), (w 1.5, scale 1.75). Euler-50: w = 1.5, 1.6. Euler-10: w = 1.6, 1.75, 1.6 with Heun-10. Euler-5: w = 1.75. FID-10K with real CLS: Euler-10, SDE-250. Latency |
+| 50K, 100K, 300K | FID-10K, Euler-10: real CLS, prior w = 1, 1.5, 1.6, 1.75 |
+| 200K | the same + SDE-250: w = 1, 1.6 |
+| 400K, sweep | FID-10K, SDE-250: w = 1.35, 1.5, 1.6, 1.75, and Joint-CFG on t in [0.05, 0.75]: (w 1.35, scale 1.5), (w 1.5, scale 1.75) |
+| 400K, final | FID-50K. SDE-250: w = 1, the best w and the best Joint-CFG setting of the sweep. Euler-50: w = 1.6. Euler-10: w = 1.6, 1.75, 1.6 with Heun-10. Euler-5: w = 1.75. FID-10K with real CLS: Euler-10, SDE-250. Latency |
 
 - The real-CLS cells use 10 training images per class unless `eval_assets/in1k_val_10k_bal.pt` exists.
 - `cfg_y` (drop only the label) is supported by the samplers but has no cell: the network never sees "no label, real CLS" in training.
