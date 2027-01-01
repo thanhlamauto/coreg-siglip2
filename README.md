@@ -4,6 +4,7 @@ This repository contains self-contained, 100%-offline-capable experiment suites 
 
 | Date | Folder | Summary | Status |
 |---|---|---|---|
+| **2027-01-02** | [`revo_t2i_b2_rad_400k/`](revo_t2i_b2_rad_400k/) | **Text-to-image REVO-B/2 and a REPA-B/2 baseline** on BLIP3o (9M images), `0→400K`, for Table 4 of RAD: FID-50K and GenEval. No account or upload needed. | CPU-tested, run `smoke` first |
 | **2026-12-31** | [`experiments/2026-12-31_u4c_pf_b_100k/`](experiments/2026-12-31_u4c_pf_b_100k/) | **REVO Pure Unified `U4C-PF`**: `SiT-B/2`, `0→100K`, the CLS replaced by 2×2 DINO tokens compressed to `4 × 192` by a frozen PCA, prior with full 4-token attention. Ablation against `U1-PF v2` at 100K. |
 | **2026-12-31** | [`revo_u1pf_v2_xl_400k/`](revo_u1pf_v2_xl_400k/) | **REVO Pure Unified `U1-PF v2` on `SiT-XL/2`**, `0→400K`: +2.37M parameters, joint (label, CLS) dropout for Joint-CFG, λ 0.05 → 0.20, prior-forcing after the DINO freeze, FID-50K table at 400K. | Ready to run |
 | **2026-12-30** | [`experiments/2026-12-30_u1pf_v2_400k/`](experiments/2026-12-30_u1pf_v2_400k/) | **REVO Pure Unified `U1-PF v2`**: `SiT-B/2`, `0→400K`, no separate prior network (+1.77M parameters), λ 0.05 → 0.20, prior-forcing after the DINO freeze, FID at 50K / 100K / 200K / 400K. | Ready to run |

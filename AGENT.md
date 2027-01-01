@@ -1,6 +1,8 @@
 # AGENT.md
 
-Newest campaign (`2026-12-31`, REVO Pure Unified `U1-PF v2`, `SiT-XL/2` 0→400K): read [`revo_u1pf_v2_xl_400k/README.md`](revo_u1pf_v2_xl_400k/README.md) and use only that folder.
+Newest campaign (`2027-01-02`, text-to-image REVO-B/2 and REPA-B/2 on BLIP3o, 0→400K): read [`revo_t2i_b2_rad_400k/README.md`](revo_t2i_b2_rad_400k/README.md) and use only that folder.
+
+Before it (`2026-12-31`, REVO Pure Unified `U1-PF v2`, `SiT-XL/2` 0→400K): read [`revo_u1pf_v2_xl_400k/README.md`](revo_u1pf_v2_xl_400k/README.md) and use only that folder.
 
 Ablation of the same day (`U4C-PF`, 2×2 tokens of 4 × 192, `SiT-B/2` 0→100K): read [`experiments/2026-12-31_u4c_pf_b_100k/README.md`](experiments/2026-12-31_u4c_pf_b_100k/README.md) and use only that folder.
 
