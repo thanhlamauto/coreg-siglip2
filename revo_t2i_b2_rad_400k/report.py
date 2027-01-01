@@ -27,9 +27,9 @@ def status():
 
 
 def report():
-    L = ["# REVO-T2I-B/2 and REPA-B/2 on BLIP3o-256 (journeydb + short-caption)", "",
+    L = ["# REVO-T2I-B/2 on BLIP3o-256 (journeydb + short-caption)", "",
          "Table 4 of RAD (B/2, 400K steps, batch 256, Euler-50, no guidance): **REPA 10.77 FID-50K / 0.138 GenEval, RAD 8.42 / 0.166**.",
-         "RAD has not published its 50K reference images. Compare FID with our own REPA run, and use the distance of that run from 10.77 as the protocol check.",
+         "RAD has not published its 50K reference images. Ours are another random 50K of the same training set, so treat small FID differences from Table 4 with care. GenEval does not depend on them.",
          "`w_prior` > 1 is guidance on the CLS prior: only `w_prior` = 1 belongs next to Table 4.", ""]
     for m in ("revo", "repa"):
         for d in sorted((OUT / m / "eval").glob("*"), key=lambda p: int(p.name) if p.name.isdigit() else -1):

@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# REVO-T2I-B/2 and its REPA-B/2 baseline on BLIP3o-256 (9M images), 0 -> 400K, for Table 4 of RAD. One node, 1, 2, 4 or 8 GPUs.
-#   bash run.sh smoke                 foreground: environment, models, 2 tars per split, all phases in 140 steps, FID and GenEval paths, time estimate
-#   bash run.sh run400k [both]        background: data (331 GB), reference, latent cache, REVO 0 -> 400K, then REPA 0 -> 400K, with evaluations
-#   bash run.sh run400k revo|repa     the same for one model
-#   bash run.sh eval400k revo|repa    background: only the evaluations that are missing
-#   bash run.sh status | pack | stop  progress | one small archive to send back | stop; the same run400k command continues from the last 2,500 steps
+# REVO-T2I-B/2 on BLIP3o-256 (9M images), 0 -> 400K, for Table 4 of RAD. One node, 1, 2, 4 or 8 GPUs.
+#   bash run.sh run400k     background, does everything: smoke test, data (331 GB), reference, latent cache, training, evaluations.
+#                           It stops by itself if the smoke test fails. The same command continues an interrupted run.
+#   bash run.sh status      progress        bash run.sh stop    stop        bash run.sh pack    one small archive to send back
+#   bash run.sh smoke       foreground: only the smoke test
+#   bash run.sh eval400k    background: only the evaluations that are missing
+# Optional, never started by the commands above: 'run400k repa' trains the REPA-B/2 baseline with the same data.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
-WHAT="${1:-}"; MODES="${2:-both}"; [[ "$MODES" == both ]] && MODES="revo repa"
-case "$WHAT" in smoke|run400k|eval400k|status|pack|stop|_run400k|_eval400k) ;; *) sed -n 2,8p run.sh; exit 2 ;; esac
-case "$MODES" in "revo repa"|revo|repa) ;; *) echo "second argument: revo, repa or both"; exit 2 ;; esac
+WHAT="${1:-}"; MODES="${2:-revo}"
+case "$WHAT" in smoke|run400k|eval400k|status|pack|stop|_run400k|_eval400k) ;; *) sed -n 2,9p run.sh; exit 2 ;; esac
+case "$MODES" in revo|repa) ;; *) echo "second argument: nothing (REVO) or repa"; exit 2 ;; esac
 source ./env.sh
 : "${ROOT:?}" "${OUT_DIR:?}"
 say() { echo "[$(date '+%F %T')] $*"; }
@@ -43,11 +44,11 @@ case "$WHAT" in
 esac
 
 if [[ "$WHAT" != _* ]]; then
-  for m in smoke run400k eval400k; do if alive "$OUT_DIR/$m.pid"; then die "$m is already running: see 'status'"; fi; done
+  for m in smoke run400k eval400k; do if [[ "${IN_RUN:-0}" != 1 ]] && alive "$OUT_DIR/$m.pid"; then die "$m is already running: see 'status'"; fi; done
   if [[ "$WHAT" != smoke ]]; then
-    [[ -s "$OUT_DIR/smoke_ok.json" ]] || die "run 'smoke' first"
+    [[ "$WHAT" == run400k || -s "$OUT_DIR/smoke_ok.json" ]] || die "nothing to evaluate yet: use 'run400k'"
     : > "$OUT_DIR/$WHAT.rc"
-    setsid nohup bash run.sh "_$WHAT" "${2:-both}" < /dev/null >> "$OUT_DIR/logs/$WHAT.log" 2>&1 &
+    setsid nohup bash run.sh "_$WHAT" "$MODES" < /dev/null >> "$OUT_DIR/logs/$WHAT.log" 2>&1 &
     echo $! > "$OUT_DIR/$WHAT.pid"; sleep 2
     echo "$WHAT ($MODES) runs in the background. Log: $OUT_DIR/logs/$WHAT.log   Progress: bash $PWD/run.sh status"; exit 0
   fi
@@ -56,6 +57,11 @@ fi
 WHAT="${WHAT#_}"; echo $$ > "$OUT_DIR/$WHAT.pid"
 trap 'r=$?; (( r == 0 )) || say "$WHAT stopped with exit code $r"; echo $r > "$OUT_DIR/$WHAT.rc"; : > "$OUT_DIR/$WHAT.pid"' EXIT
 trap 'trap - TERM INT EXIT; echo 143 > "$OUT_DIR/$WHAT.rc"; : > "$OUT_DIR/$WHAT.pid"; kill 0; exit 143' TERM INT
+
+if [[ "$WHAT" == run400k && ! -s "$OUT_DIR/smoke_ok.json" ]]; then
+  say "smoke test first"; IN_RUN=1 bash run.sh smoke || die "the smoke test failed, so the long run was not started. Logs: the newest $OUT_DIR/smoke_* folder"
+  source ./env.sh   # the smoke test may have chosen another NCCL
+fi
 
 # ---- GPUs: the largest power of two of the visible ones (the global batch is always 256)
 IFS=, read -ra ALL <<< "${CUDA_VISIBLE_DEVICES:-$(nvidia-smi --query-gpu=index --format=csv,noheader | paste -sd, -)}"; (( ${#ALL[@]} > 0 )) || die "no GPU"
@@ -156,8 +162,7 @@ if [[ "$WHAT" == smoke ]]; then
   while :; do
     T="$K/mb$MICRO_BS"; say "training smoke, micro-batch $MICRO_BS x $((L / MICRO_BS)) on $N GPUs"
     if train revo "$T/revo" "$SD/tars" "$SD/latents" "$SD/ref/val_1024.pt" "${F[@]}" "${R[@]}" --stop-step 25 \
-      && train revo "$T/revo" "$SD/tars" "$SD/latents" "$SD/ref/val_1024.pt" "${F[@]}" "${R[@]}" --stop-step 140 --compile-check \
-      && train repa "$T/repa" "$SD/tars" "$SD/latents" "$SD/ref/val_1024.pt" "${F[@]}" --stop-step 70; then break; fi
+      && train revo "$T/revo" "$SD/tars" "$SD/latents" "$SD/ref/val_1024.pt" "${F[@]}" "${R[@]}" --stop-step 140 --compile-check; then break; fi
     grep -qi "out of memory" "$T"/*/stdout.log || { tail -n 30 "$T"/*/stdout.log; die "training"; }
     (( MICRO_BS >= 16 )) || die "not enough GPU memory"
     say "out of memory"; MICRO_BS=$((MICRO_BS / 2))
@@ -166,7 +171,6 @@ if [[ "$WHAT" == smoke ]]; then
   say "evaluation smoke"; C="$T/revo/checkpoints/0000140.pt"
   fid_cell "$C" "$K/eval" "$SD/ref" e10 64 10 1.75 prior || { tail -n 15 "$K"/eval/*.log; die "FID path"; }
   fid_cell "$C" "$K/eval" "$SD/ref" oracle 64 10 1.0 real || { tail -n 15 "$K"/eval/*.log; die "oracle path"; }
-  fid_cell "$T/repa/checkpoints/0000070.pt" "$K/eval" "$SD/ref" repa 64 10 1.0 prior || { tail -n 15 "$K"/eval/*.log; die "REPA path"; }
   ge_cell "$C" "$K/eval" ge 10 1.0 --max-prompts 4 || { tail -n 15 "$K"/eval/*ge*.log; die "GenEval path"; }
   "$PYBIN" check_smoke.py "$K" "$T" "$GB" > "$K/ok.json" || { cat "$K/ok.json"; die "smoke numbers"; }
   echo "$MICRO_BS" > "$OUT_DIR/micro_bs"; cp "$K/ok.json" "$OUT_DIR/smoke_ok.json"; cat "$K/ok.json"; find "$T" -name '*.pt' -type f -delete

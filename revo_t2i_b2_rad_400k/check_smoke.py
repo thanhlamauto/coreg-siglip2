@@ -18,14 +18,17 @@ def its(mode, lo, hi):
 
 dino, w1, v1 = its("revo", 50, 80)
 pf, w2, v2 = its("revo", 100, 140)
-repa, w3, v3 = its("repa", 40, 70)
 enc = sum(json.load(open(f))["img_s"] for f in glob.glob(f"{K}/bench_*.json"))
 ge = json.load(open(f"{K}/eval/geneval_ge.json"))
 assert ge["n_images"] == 16, ge
-for c in ("e10", "oracle", "repa"):
+for c in ("e10", "oracle"):
     assert math.isfinite(json.load(open(f"{K}/eval/fid_{c}.json"))["fid"]), c
 d = [json.loads(x) for x in open(f"{T}/revo/diag.jsonl")][-1]
+warn = []
+if max(w1, w2) * max(dino, pf) > 0.2:
+    warn.append("data loading takes over 20% of the time: raise NUM_WORKERS or move ROOT to a faster disk")
 print(json.dumps(dict(
-    it_per_s=dict(revo_dino_training=round(dino, 2), revo_prior_forcing=round(pf, 2), repa=round(repa, 2)), data_wait_s=max(w1, w2, w3), vram_gb=max(v1, v2, v3), gpu_gb=round(GB / 1000, 1),
-    hours=dict(latent_cache=round(N_IMAGES / enc / 3600, 1), revo_400k=round((50e3 / dino + 350e3 / pf) / 3600, 1), repa_400k=round(400e3 / repa / 3600, 1)),
+    it_per_s=dict(revo_dino_training=round(dino, 2), revo_prior_forcing=round(pf, 2)), data_wait_s=max(w1, w2), vram_gb=max(v1, v2), gpu_gb=round(GB / 1000, 1),
+    hours=dict(latent_cache=round(N_IMAGES / enc / 3600, 1), revo_400k=round((50e3 / dino + 350e3 / pf) / 3600, 1)),
+    warnings=warn,
     note="hours are training only: add the 331 GB download and the evaluations", diag={k: d[k] for k in ("dino_erank", "val_img_clean_ema", "val_img_null_ema", "grad_ratio") if k in d}), indent=1))
